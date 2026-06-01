@@ -1,0 +1,3158 @@
+---
+title: "data_simulation"
+output: html_document
+date: "2026-06-01"
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# knitr::opts_chunk$set(echo=FALSE, warning=FALSE, message=FALSE, include=FALSE)
+```
+
+# Load packages
+```{r, include = FALSE}
+library(tidyverse)
+library(bnlearn)
+library(future)
+library(future.apply)
+library(ggrepel)
+library(dbscan)
+library(scales)
+library(cowplot)
+library(tikzDevice)
+```
+
+
+# Clean encironment, console, etc.
+```{r}
+rm(list = ls())
+graphics.off()
+cat("\014")
+```
+
+
+
+# Set some parameters
+```{r}
+N_vec <- round(exp(seq(log(30), log(500), length.out = 5)), -1)
+n_trials_vec <- round(exp(seq(log(50), log(1000), length.out = 8)), -1)
+n_reps <- 50 # number of repetitions for each combination
+
+
+incl_plotting <- FALSE # if TRUE plots are created
+
+
+print(str_c("N: ", str_c(N_vec, collapse = ", ")))
+print(str_c("n_trials: ", str_c(n_trials_vec, collapse = ", ")))
+
+
+comb <- expand.grid(
+  N = N_vec,
+  n_trials = n_trials_vec,
+  irep = 1:n_reps
+)
+
+cur_folders <- str_c(
+  "N.", comb$N,
+  "_nTrials.", comb$n_trials,
+  "_irep.", comb$irep
+)
+
+
+n_sampled_sets <-length(N_vec)*length(n_trials_vec)*n_reps
+print(str_c("Data sets to be sampled: ", n_sampled_sets))
+
+cols <- c(
+  "green",    # high
+  "yellow",   # medium
+  "grey"      # low
+)
+
+eps_diff_rel <- 3 # rel epsilon krit increase (for RMSE)
+num_steps_slope <- 1 # how many steps to consider for linear slope in the past
+      
+cpts <- c(
+  # "belief_t",
+  "belief_t1",
+  "choice_t",
+  "uncertainty_t"
+)
+```
+
+
+# Sampling
+
+## List for all sampled data
+```{r}
+vec_combs <- with(
+  comb,
+  paste0(
+    "N.", N,
+    "_nTrials.", n_trials,
+    "_irep.", irep
+  )
+)
+
+
+list_data_all <- vector("list", length(vec_combs))
+names(list_data_all) <- vec_combs
+
+
+list_best_grouping <- list() # only for current data set
+```
+
+
+
+## Prepare data frames for results
+```{r}
+
+cols_needed <- c(
+  "ID"
+)
+
+list_save_stuff <- setNames(
+    lapply(N_vec, function(N) {
+      setNames(
+        lapply(n_trials_vec, function(trial) {
+          setNames(
+            lapply(1:n_reps, function(trial) {
+              c(list(
+                list_ID_trials = NULL,
+                list_ID_fit = NULL,
+                df_participants = NA)
+            )
+          }),
+          1:n_reps
+        )
+      }),
+      n_trials_vec
+    )
+  }),
+  N_vec
+)
+
+
+
+list_compare_methods <- setNames(
+    lapply(N_vec, function(N) {
+      setNames(
+        lapply(n_trials_vec, function(trial) {
+          setNames(
+            lapply(1:n_reps, function(trial) {
+              c(list(
+                # list_ID_trials = NULL,
+                # list_ID_fit = NULL,
+                # df_participants = NA,
+                df_best_grouping = NULL),
+                setNames(
+                  lapply(cpts, function(cpt) {
+          
+      
+                  df <- data.frame(
+                    ID = seq_len(N)
+                  )
+                  
+                  # Add required columns initialized with NA
+                  for (col in cols_needed) {
+                    df[[col]] <- NA
+                  }
+                  
+                  # Ensure correct ID assignment
+                  df$ID <- 1:N
+                  
+                  # Wrap into structured list output
+                  list(
+                    df_comparison = df,
+                    df_distances = NA,
+                    df_epsilon = NA
+                    # df_mean_group_CPTs = NA
+                  )
+                }),
+                cpts
+              )
+            )
+          }),
+          1:n_reps
+        )
+      }),
+      n_trials_vec
+    )
+  }),
+  N_vec
+)
+
+```
+
+
+
+## Remove all folders OR old folders that will be created new (others remain)
+```{r}
+folders <- list.dirs(file.path("plots", "loop_NnTrials"), recursive = TRUE, full.names = TRUE)
+folders_new <- folders[str_detect(folders, str_c(cur_folders, collapse = "|"))]
+
+
+unlink(folders, recursive = TRUE, force = TRUE) # remove all
+
+```
+
+## Probabilities for the groups
+```{r}
+# prior belief
+p_type_prior <- data.frame(
+  type = c("absolute", "strong", "medium", "equal"),
+  p = c(0.1, 0.6, 0.25, 0.050)
+)
+
+p_type_uncertainty <- data.frame(
+  type = c("pos_prior", "unsecure", "secure"),
+  p = c(0.5, 0.3, 0.2)
+)
+
+p_type_choice <- data.frame(
+  type = c("prior_focussed", "evidence_sensitive", "semi_prior_focussed", "semi_evidence_sensitive", "equal_prior_evidence", "neg_bias"),
+  p = c(0.15, 0.17, 0.23, 0.18, 0.16, 0.11)
+)
+
+
+## Dependent probabilities for B_t+1
+
+p_type_B_t_plus_1 <- data.frame(
+  type_prior_belief = rep(p_type_prior$type, each = 4),
+  type_B_t_plus_1 = rep(c("choiceBased", "sceptic", "persistent", "unsecure"), length(p_type_prior$type)),
+  p = c(
+    0.11, 0.09, 0.74, 0.05, # absolute
+    0.15, 0.15, 0.60, 0.10, # strong
+    0.20, 0.30, 0.40, 0.10, # medium
+    0.15, 0.10, 0.05, 0.70  # equal
+  )
+)
+
+## Prior belief
+p_prior_belief <- data.frame(
+  # type_prior_belief = rep(p_type_prior$type, each = 3),
+  colour = rep(cols, 1),
+  absolute = c(
+    1.0, 0.0, 0.0 # absolute
+  ),
+  strong = c(
+    0.9, 0.1, 0.0 # strong
+  ),
+  medium = c(
+    0.7, 0.2, 0.1 # medium
+  ),
+  equal = c(
+    1/3, 1/3, 1/3  # equal
+  )
+)
+
+# check for correctness (all probs sum to 1)
+p_prior_belief %>% 
+  summarise(
+    across(
+      -c(colour),
+      sum,
+      na.rm = TRUE
+    )
+  )
+
+## Uncertainty
+p_uncertainty <- data.frame(
+  belief = rep(cols, each = 12),
+  correct_colour = rep(rep(cols, each = 4), 3),
+  uncertainty = rep(1:4, 9),
+  pos_prior = c( # pos_prior
+    0.0, 0.0, 0.0, 1.0,
+    0.0, 0.4, 0.6, 0.0,
+    0.9, 0.1, 0.0, 0.0,
+    0.0, 0.6, 0.4, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+    0.0, 0.4, 0.6, 0.0,
+    0.9, 0.1, 0.0, 0.0,
+    0.0, 0.4, 0.6, 0.0,
+    0.0, 0.0, 0.0, 1.0
+  ),
+  unsecure = c( # unsecure
+    0.10, 0.10, 0.30, 0.50,
+    0.20, 0.70, 0.10, 0.00,
+    0.80, 0.15, 0.05, 0.00,
+    0.20, 0.70, 0.10, 0.00,
+    0.10, 0.10, 0.30, 0.50,
+    0.20, 0.70, 0.10, 0.00,
+    0.80, 0.15, 0.05, 0.00,
+    0.20, 0.70, 0.10, 0.00,
+    0.10, 0.10, 0.30, 0.50
+  ),
+  secure = c( # secure
+    0.00, 0.00, 0.00, 1.00,
+    0.00, 0.02, 0.08, 0.90,
+    0.00, 0.05, 0.15, 0.80,
+    0.02, 0.08, 0.20, 0.70,
+    0.00, 0.00, 0.10, 0.90,
+    0.05, 0.15, 0.20, 0.60,
+    0.10, 0.20, 0.30, 0.40,
+    0.05, 0.15, 0.30, 0.50,
+    0.00, 0.05, 0.15, 0.80
+  )
+)
+
+# check for correctness (all probs sum to 1)
+p_uncertainty %>% 
+  group_by(belief, correct_colour) %>% 
+  summarise(
+    across(
+      -c(uncertainty),
+      sum,
+      na.rm = TRUE
+    )
+  )
+
+
+## Choice
+p_choice <- data.frame(
+  belief = rep(cols, each = 9),
+  correct_colour = rep(rep(cols, each = 3), 3),
+  choice = rep(cols, 9),
+  prior_focussed = c( # prior_focussed
+    1.0, 0.0, 0.0,
+    0.9, 0.1, 0.0,
+    0.9, 0.0, 0.1,
+    0.1, 0.9, 0.0,
+    0.0, 1.0, 0.0,
+    0.0, 0.9, 0.1,
+    0.1, 0.0, 0.9,
+    0.0, 0.1, 0.9,
+    0.0, 0.0, 1.0
+  ),
+  evidence_sensitive = c( # evidence_sensitive
+    1.0, 0.0, 0.0,
+    0.1, 0.9, 0.0,
+    0.1, 0.0, 0.9,
+    0.9, 0.1, 0.0,
+    0.0, 1.0, 0.0,
+    0.0, 0.1, 0.9,
+    0.9, 0.0, 0.1,
+    0.0, 0.9, 0.1,
+    0.0, 0.0, 1.0
+  ),
+  semi_prior_focussed = c( # semi_prior_focussed
+    1.0, 0.0, 0.0,
+    0.7, 0.3, 0.0,
+    0.7, 0.0, 0.3,
+    0.3, 0.7, 0.0,
+    0.0, 1.0, 0.0,
+    0.0, 0.7, 0.3,
+    0.3, 0.0, 0.7,
+    0.0, 0.3, 0.7,
+    0.0, 0.0, 1.0
+  ),
+  semi_evidence_sensitive = c( # semi_evidence_sensitive
+    1.0, 0.0, 0.0,
+    0.3, 0.7, 0.0,
+    0.3, 0.0, 0.7,
+    0.7, 0.3, 0.0,
+    0.0, 1.0, 0.0,
+    0.0, 0.3, 0.7,
+    0.7, 0.0, 0.3,
+    0.0, 0.7, 0.3,
+    0.0, 0.0, 1.0
+  ),
+  equal_prior_evidence = c( # equal_prior_evidence
+    1.0, 0.0, 0.0,
+    0.5, 0.5, 0.0,
+    0.5, 0.0, 0.5,
+    0.5, 0.5, 0.0,
+    0.0, 1.0, 0.0,
+    0.0, 0.5, 0.5,
+    0.5, 0.0, 0.5,
+    0.0, 0.5, 0.5,
+    0.0, 0.0, 1.0
+  ),
+  neg_bias = c( # neg_bias
+    1.0, 0.0, 0.0,
+    0.1, 0.9, 0.0,
+    0.1, 0.0, 0.9,
+    0.1, 0.9, 0.0,
+    0.0, 1.0, 0.0,
+    0.0, 0.1, 0.9,
+    0.1, 0.0, 0.9,
+    0.0, 0.1, 0.9,
+    0.0, 0.0, 1.0
+  )
+)
+
+# check for correctness (all probs sum to 1)
+p_choice %>% 
+  group_by(belief, correct_colour) %>% 
+  summarise(
+    across(
+      -c(choice),
+      sum,
+      na.rm = TRUE
+    )
+  )
+
+
+
+## Feedback
+p_feedback <- data.frame(
+  choice = rep(cols, each = 6),
+  correct_colour = rep(rep(cols, each = 2), 3),
+  feedback = rep(c("yes", "no"), 9),
+  prob = c( # same for all
+    1, 0,
+    0, 1,
+    0, 1,
+    0, 1,
+    1, 0,
+    0, 1,
+    0, 1,
+    0, 1,
+    1, 0
+  )
+)
+
+
+# check for correctness (all probs sum to 1)
+p_feedback %>% 
+  group_by(choice, correct_colour) %>% 
+  summarise(
+    across(
+      -c(feedback),
+      sum,
+      na.rm = TRUE
+    )
+  )
+
+
+## Belief (t+1)
+p_B_t_plus_1 <- data.frame(
+  belief = rep(cols, each = 18),
+  choice = rep(rep(cols, each = 6), 3),
+  feedback = rep(rep(c("yes", "no"), each = 3), 9),
+  B_t_plus_1 = rep(cols, 18),
+  choiceBased = c( # choice
+    1.00, 0.00, 0.00,
+    0.20, 0.50, 0.30,
+    0.20, 0.80, 0.00,
+    0.80, 0.10, 0.10,
+    0.30, 0.00, 0.70,
+    0.80, 0.10, 0.10,
+    0.80, 0.20, 0.00,
+    0.10, 0.80, 0.10,
+    0.00, 1.00, 0.00,
+    0.40, 0.20, 0.40,
+    0.00, 0.20, 0.80,
+    0.10, 0.80, 0.10,
+    0.70, 0.00, 0.30,
+    0.10, 0.10, 0.80, 
+    0.00, 0.80, 0.20,
+    0.10, 0.10, 0.80,
+    0.00, 0.00, 1.00,
+    0.30, 0.50, 0.20
+  ),
+  sceptic = c( # sceptic
+    0.80, 0.15, 0.05,
+    0.10, 0.40, 0.50,
+    0.02, 0.90, 0.08,
+    0.40, 0.10, 0.50,
+    0.01, 0.07, 0.92,
+    0.20, 0.30, 0.50,
+    0.30, 0.60, 0.10,
+    0.05, 0.45, 0.50,
+    0.02, 0.83, 0.15,
+    0.01, 0.09, 0.90,
+    0.01, 0.04, 0.95,
+    0.01, 0.70, 0.29,
+    0.20, 0.10, 0.70,
+    0.01, 0.09, 0.90,
+    0.00, 0.20, 0.80,
+    0.01, 0.04, 0.95,
+    0.01, 0.09, 0.90,
+    0.01, 0.59, 0.40
+  ),
+  persistent = c( # persistent
+    0.98, 0.01, 0.01,
+    0.80, 0.15, 0.05,
+    0.80, 0.20, 0.00,
+    0.95, 0.02, 0.03,
+    0.80, 0.10, 0.10,
+    0.95, 0.04, 0.01,
+    0.15, 0.80, 0.05,
+    0.04, 0.90, 0.06,
+    0.03, 0.95, 0.02,
+    0.15, 0.80, 0.05,
+    0.05, 0.80, 0.15,
+    0.08, 0.90, 0.02,
+    0.15, 0.05, 0.80,
+    0.05, 0.05, 0.90,
+    0.05, 0.15, 0.80,
+    0.05, 0.05, 0.90, 
+    0.01, 0.01, 0.98,
+    0.10, 0.10, 0.80
+  ),
+  unsecure = c( # unsecure
+    0.60, 0.20, 0.20,
+    0.40, 0.30, 0.30,
+    0.40, 0.50, 0.10, 
+    0.50, 0.30, 0.20, 
+    0.40, 0.20, 0.40,
+    0.40, 0.40, 0.20,
+    0.50, 0.30, 0.20,
+    0.20, 0.45, 0.35,
+    0.20, 0.60, 0.20,
+    0.40, 0.20, 0.40,
+    0.15, 0.40, 0.45,
+    0.30, 0.45, 0.25,
+    0.45, 0.20, 0.35,
+    0.20, 0.30, 0.50,
+    0.20, 0.50, 0.30,
+    0.30, 0.20, 0.50, 
+    0.20, 0.20, 0.60,
+    0.40, 0.40, 0.20
+  )
+)
+
+# check for correctness (all probs sum to 1)
+p_B_t_plus_1 %>% 
+  group_by(belief, choice, feedback) %>% 
+  summarise(
+    across(
+      -c(B_t_plus_1),
+      sum,
+      na.rm = TRUE
+    )
+  )
+```
+
+
+## Define functions 
+
+### Jan
+```{r}
+# phase 1
+
+distance_1DEED <- function(phi_1, phi_2) {
+  stopifnot(length(phi_1) == length(phi_2))
+  stopifnot(all(phi_1 > 0))
+  stopifnot(all(phi_2 > 0))
+  max(abs(phi_1 - phi_2) / pmin(abs(phi_1), abs(phi_2)))
+}
+
+distance_RMSE <- function(phi_1, phi_2) {
+  stopifnot(length(phi_1) == length(phi_2))
+  stopifnot(all(phi_1 > 0))
+  stopifnot(all(phi_2 > 0))
+  sqrt(mean((phi_1 - phi_2)^2))
+}
+
+distance_sum <- function(phi_1, phi_2) {
+  stopifnot(length(phi_1) == length(phi_2))
+  stopifnot(all(phi_1 > 0))
+  stopifnot(all(phi_2 > 0))
+  sum(abs((phi_1 - phi_2)))
+}
+
+
+distance_used <- distance_RMSE
+
+distance_matrix <- function(group_factors, replace_zero_value, cpt_to_compare) {
+  m <- length(group_factors)
+  d <- matrix(0, nrow = m, ncol = m)
+  if (m < 2) return(d)
+  for (i in seq_len(m - 1)) {
+    for (j in (i + 1):m) {
+      vec_1 <- group_factors[[i]][[cpt_to_compare]][["prob"]]
+      vec_2 <- group_factors[[j]][[cpt_to_compare]][["prob"]]
+      vec_1[vec_1 == 0] <- replace_zero_value
+      vec_2[vec_2 == 0] <- replace_zero_value
+      d[i, j] <- distance_used(vec_1, vec_2)
+    }
+  }
+  d
+}
+
+
+# phase 2
+
+hierarchical_clustering <- function(
+  all_factors,
+  cpt_to_compare,
+  replace_zero_value = 1e-6
+) {
+  
+  # name list if names are not included (should be IDs)
+  factor_names <- names(all_factors)
+  if (is.null(factor_names)) {
+    factor_names <- as.character(seq_along(all_factors))
+  }
+  
+  Lambda <- distance_matrix(all_factors, replace_zero_value, cpt_to_compare)
+  
+  m <- length(all_factors)
+  if (m < 2) return(list(L = list(), epsilon = numeric(0)))
+
+  active_Lambda <- Lambda
+  active <- rep(TRUE, m)
+  trees_at <- vector("list", m) # save list structure of grouping
+  epsilon <- numeric(m - 1)
+  
+  # data frame for better overview of grouping process
+  df_groups <- data.frame(
+    epsilon = rep(NA, m - 1),
+    nGroups = NA,
+    minGroupSize = NA,
+    maxGroupSize = NA
+  )
+  
+  df_groups[paste0("ID_", 1:m)] <- lapply(1:m, function(i) rep(i, nrow(df_groups)))
+
+  
+  for (l in seq_len(m - 1)) {
+    # if (l == 70) {
+    #   sdfsf
+    # }
+    ai <- which(active) # only active IDs (once they have been grouped, they become inactive and the group is used instead)
+    sub <- active_Lambda[ai, ai, drop = FALSE]
+    sub[lower.tri(sub, diag = TRUE)] <- Inf
+    pos <- which.min(sub) # index of lowest distance (take first if multiple possibilities)
+    row_local <- ((pos - 1) %% nrow(sub)) + 1 # row of that lowest index (counts column-wise)
+    col_local <- ((pos - 1) %/% nrow(sub)) + 1 # column of that lowest index
+    i_prime <- ai[row_local] # active ones
+    j_prime <- ai[col_local] # active ones
+    df_groups$epsilon[l] <- epsilon[l] <- active_Lambda[i_prime, j_prime] # new epsilon (lowest epsilon for new group)
+    
+    # combine group IDs
+    cur_i_IDs <- df_groups[l, colnames(df_groups) == str_c("ID_", i_prime)]
+    cur_j_IDs <- df_groups[l, colnames(df_groups) == str_c("ID_", j_prime)]
+    
+    # replace cells in data frame
+    df_groups[l:(m - 1), colnames(df_groups) == str_c("ID_", i_prime)] <- str_c(cur_i_IDs, ", ", cur_j_IDs) # i by group
+    df_groups[l:(m - 1), colnames(df_groups) == str_c("ID_", j_prime)] <- "-" # remove j
+    
+    # get nGroups
+    cur_row <- df_groups %>% 
+      select(contains("ID_")) %>% 
+      .[l, ] 
+    df_groups$nGroups[l] <- length(cur_row) - sum(cur_row == "-")
+    
+    
+    # get max and min group size
+    for (i_minmax in 1:length(cur_row)) {
+      if (cur_row[i_minmax] != "-") {
+        cur_num <- cur_row[i_minmax] %>% str_count(", ") + 1
+      }
+      
+      if (i_minmax == 1) {
+        cur_min <- cur_num
+        cur_max <- cur_num
+      } else if (cur_num < cur_min) {
+        cur_min <- cur_num
+      } else if (cur_num > cur_max) {
+        cur_max <- cur_num
+      }
+    }
+    
+    df_groups$minGroupSize[l] <- cur_min
+    df_groups$maxGroupSize[l] <- cur_max
+
+    rm (cur_min)
+    rm(cur_max)
+    
+    
+    # save structure and grouping process
+    has_tree_i <- !is.null(trees_at[[i_prime]])
+    has_tree_j <- !is.null(trees_at[[j_prime]])
+    leaf_i <- if (has_tree_i) trees_at[[i_prime]] else all_factors[[i_prime]]
+    leaf_j <- if (has_tree_j) trees_at[[j_prime]] else all_factors[[j_prime]]
+    new_tree <- list(leaf_i, leaf_j, l) # both data (or group data) and l as index when they where grouped
+    names(new_tree) <- c(str_c("ID_", i_prime), str_c("ID_", j_prime), "idx")
+
+    trees_at[[i_prime]] <- new_tree
+    trees_at[j_prime] <- list(NULL)
+    
+
+    # distances from other IDs (k) to the new group (i+j) 
+    for (k in ai) {
+      if (k == i_prime || k == j_prime) next
+      if (k > j_prime) {
+        active_Lambda[i_prime, k] <- max( # replace i by group distance (in upper half of matrix)
+          active_Lambda[i_prime, k], active_Lambda[j_prime, k] # max. distance
+        )
+      } else if (k < i_prime) {
+        active_Lambda[k, i_prime] <- max(
+          active_Lambda[k, i_prime], active_Lambda[k, j_prime]
+        )
+      } else {
+        active_Lambda[i_prime, k] <- max(
+          active_Lambda[i_prime, k], active_Lambda[k, j_prime]
+        )
+      }
+    }
+
+    active[j_prime] <- FALSE # remove j from active (i represents group i-j now)
+  }
+
+  L <- trees_at[!vapply(trees_at, is.null, logical(1))]
+  list(list = L, epsilon = epsilon, df_groups = df_groups)
+
+  
+}
+```
+
+### Simulate data
+```{r}
+simulate_participant <- function(i_ID) {
+      
+  # participant ID
+  cur_ID <- names(list_ID_trials)[i_ID]
+
+  # create participant dataframe
+  cur_df <- df_trials
+
+  # participant types
+  cur_type_prior <- df_participants$type_prior_belief[i_ID]
+  cur_type_uncertainty <- df_participants$type_uncertainty[i_ID]
+  cur_type_choice <- df_participants$type_choice[i_ID]
+  cur_type_B_t_plus_1 <- df_participants$type_B_t_plus_1[i_ID]
+
+  for (i_trial in 1:nrow(cur_df)) {
+
+    # set belief
+    if (i_trial == 1) {
+
+      cur_belief <- df_participants$prior[
+        df_participants$ID == cur_ID
+      ]
+
+      cur_df$belief[1] <- cur_belief
+
+    } else {
+
+      cur_belief <- cur_df$belief[i_trial]
+
+    }
+
+    # correct colour
+    cur_correct_colour <- cur_df$correct_colour[[i_trial]]
+
+    # uncertainty
+    tmp_unc <- p_uncertainty[
+      p_uncertainty$belief == cur_belief &
+      p_uncertainty$correct_colour == cur_correct_colour,
+    ]
+
+    cur_df$uncertainty[i_trial] <- sample(
+      tmp_unc$uncertainty,
+      1,
+      prob = tmp_unc[[cur_type_uncertainty]]
+    )
+
+    # choice
+    tmp_choice <- p_choice[
+      p_choice$belief == cur_belief &
+      p_choice$correct_colour == cur_correct_colour,
+    ]
+
+    cur_choice <- sample(
+      tmp_choice$choice,
+      1,
+      prob = tmp_choice[[cur_type_choice]]
+    )
+
+    cur_df$choice[i_trial] <- cur_choice
+
+    # feedback
+    tmp_feedback <- p_feedback[
+      p_feedback$choice == cur_choice &
+      p_feedback$correct_colour == cur_correct_colour,
+    ]
+
+    cur_feedback <- sample(
+      tmp_feedback$feedback,
+      1,
+      prob = tmp_feedback$prob
+    )
+
+    cur_df$feedback[i_trial] <- cur_feedback
+
+    # next belief
+    if (i_trial < nrow(cur_df)) {
+
+      tmp_belief <- p_B_t_plus_1[
+        p_B_t_plus_1$belief == cur_belief &
+        p_B_t_plus_1$choice == cur_choice &
+        p_B_t_plus_1$feedback == cur_feedback,
+      ]
+
+      cur_df$belief[i_trial + 1] <- sample(
+        tmp_belief$B_t_plus_1,
+        1,
+        prob = tmp_belief[[cur_type_B_t_plus_1]]
+      )
+    }
+  }
+
+  cur_df
+}
+```
+
+### Get idx (for printing only)
+```{r}
+get_idx <- function(n, vec) {
+  match(n, vec)
+}
+```
+
+
+
+## Loop over N and nTrials
+```{r, warning = FALSE, message = FALSE}
+set.seed(32)
+
+i_completed_data_set <- 0
+
+for (N in N_vec) {
+  for (n_trials in n_trials_vec) {
+    for (i_rep in 1:n_reps) {
+      all_trials <- sample(cols, n_trials, replace = TRUE)
+      
+      cur_folder <- str_c("N.", N, "_nTrials.", n_trials, "_irep.", i_rep)
+      plotFolder <- file.path("plots", "loop_NnTrials", cur_folder)
+      
+      # create folder for that combination of N and nTrials
+      dir.create(plotFolder, recursive = TRUE, showWarnings = FALSE)
+      
+  
+      
+      # Sample participants with types
+      df_participants <- data.frame(
+        ID = 1:N,
+        # ID = 10001:(10000 + N),
+        type_prior_belief = sample(p_type_prior$type, N, replace = TRUE, p = p_type_prior$p),
+        type_uncertainty = sample(p_type_uncertainty$type, N, replace = TRUE, p = p_type_uncertainty$p),
+        type_choice = sample(p_type_choice$type, N, replace = TRUE, p = p_type_choice$p)
+      )
+      
+      # add dependent variables
+      df_participants$type_B_t_plus_1 <- NA
+      df_participants$prior <- NA
+      
+      for (i in 1:nrow(df_participants))  {
+        
+        # current types for that participant
+        cur_type_prior <- df_participants$type_prior_belief[i] 
+        cur_type_uncertainty <- df_participants$type_uncertainty[i] 
+        cur_type_choice <- df_participants$type_choice[i] 
+      
+        # add B (t+1) type
+        p_sample <- p_type_B_t_plus_1[p_type_B_t_plus_1$type_prior_belief == cur_type_prior, ] %>% 
+          select(p) %>% 
+          .[ , 1]
+        
+        df_participants$type_B_t_plus_1[i] <- sample(unique(p_type_B_t_plus_1$type_B_t_plus_1), 1, p = p_sample)
+        
+        
+        # add prior belief
+        cur_p_prior <- p_prior_belief %>% 
+          select(cur_type_prior) %>% 
+          .[[1]]
+        
+        df_participants$prior[i] <- cur_prior <- sample(cols, 1, prob = cur_p_prior)
+        
+      }
+      
+      rm(i)
+      
+      list_save_stuff[[as.character(N)]][[as.character(n_trials)]][[i_rep]][["df_participants"]] <- df_participants
+      
+      # Parallel: Sample data for participants
+      df_trials <- data.frame(
+        belief = NA,
+        correct_colour = all_trials,
+        uncertainty = NA,
+        choice = NA,
+        feedback = NA
+      )
+      
+      # list for all participants
+      list_ID_trials <- vector("list", N)
+      names(list_ID_trials) <- as.character(1:N)
+      list_ID_trials <- lapply(list_ID_trials, function(x) df_trials) # each list contains data frame df_trials
+      
+      
+      # Use all available cores minus one
+      RNGkind("L'Ecuyer-CMRG") # for seed in parallel
+      # set.seed(32)
+      plan(multisession, workers = parallel::detectCores() - 1)
+    
+      
+      # print(str_c("          Start sampling (", format(Sys.time(), "%H:%M"), "): N = ", length(list_ID_trials), ", n_trials = ", n_trials))
+      
+      list_ID_trials <- future_lapply(
+        1:length(list_ID_trials),
+        simulate_participant,
+        future.seed = 32,
+        future.scheduling = 1
+      )
+      
+      names(list_ID_trials) <- as.character(1:N)
+      
+      
+      list_data_all[[str_c("N.", N, "_nTrials.", n_trials, "_irep.", i_rep)]] <- list_ID_trials
+      
+      list_save_stuff[[as.character(N)]][[as.character(n_trials)]][[i_rep]][["list_ID_trials"]] <- list_ID_trials
+      
+      # DBN
+      
+      ## Structure
+      dag <- model2network("[belief_t][correct_colour_t][uncertainty_t|belief_t:correct_colour_t][choice_t|belief_t:correct_colour_t][feedback_t|choice_t:correct_colour_t][belief_t1|belief_t:feedback_t:choice_t]")
+      
+      
+      ## Fit per participant
+      list_ID_fit <- list()
+      
+      for (i_ID in 1:length(list_ID_trials)) {
+        # prepare data
+        cur_data <- list_ID_trials[[i_ID]]
+        
+        cur_data_dbn <- cur_data %>%
+          mutate(
+            belief_t = belief %>% factor(levels = c("green", "yellow", "grey"), ordered = TRUE),
+            belief_t1 = lead(belief) %>% factor(levels = c("green", "yellow", "grey"), ordered = TRUE),
+            uncertainty_t = uncertainty %>% factor(levels = 1:4, ordered = TRUE),
+            choice_t = choice %>% factor(levels = c("green", "yellow", "grey"), ordered = TRUE),
+            feedback_t = feedback %>% factor(levels = c("yes", "no"), ordered = TRUE),
+            correct_colour_t = correct_colour %>% factor(levels = c("green", "yellow", "grey"), ordered = TRUE)
+          ) %>%
+          na.omit() %>% 
+          select(-c(belief, correct_colour, uncertainty, choice, feedback))
+        
+        cur_data_dbn[] <- lapply(cur_data_dbn, as.factor)
+
+
+        # fit
+        cur_fit <- bn.fit(dag, cur_data_dbn, method = "bayes")
+        
+        list_ID_fit[[i_ID]] <- cur_fit
+        names(list_ID_fit)[i_ID] <- i_ID
+        
+        
+        
+       
+      }
+      
+      
+      list_save_stuff[[as.character(N)]][[as.character(n_trials)]][[i_rep]][["list_ID_fit"]] <- list_ID_fit
+        
+      
+      
+      # print(str_c("          Start finding groups (", format(Sys.time(), "%H:%M"), ")"))
+      
+      # Groups
+      
+      ## Apply functions
+      list_cpts <- list()
+      df_best <- data.frame(
+          cpt = cpts,
+          best_grouping_real_n = NA,
+          best_grouping_whisker = NA,
+          best_grouping_z1 = NA,
+          best_grouping_z2 = NA,
+          best_grouping_z3 = NA
+        )
+      
+      for (cpt_to_compare in cpts) {
+        x <- hierarchical_clustering(list_ID_fit, cpt_to_compare)
+        # print(str_c("          Finished hierarchical_clustering (", format(Sys.time(), "%H:%M"), ")"))
+        list_cpts[[cpt_to_compare]] <- x
+        # View(x$df_groups)
+        
+        # View(list_cpts[[cpt_to_compare]]$df_groups)
+        cur_df <- list_cpts[[cpt_to_compare]]$df_groups
+        
+        
+        type_name <- ifelse(
+          cpt_to_compare == "belief_t1",
+          "B_t_plus_1",
+          str_remove(cpt_to_compare, "_t")
+        )
+        
+        # find best epsilon
+        cur_df_eps <- cur_df %>% 
+          mutate(
+            num = 1:nrow(cur_df),
+            eps_lead = lead(epsilon)
+            # eps_lag = lag(epsilon),
+            # eps_krit_old = epsilon + epsilon*eps_diff_rel
+          ) %>% 
+          mutate(
+            eps_diff_next = eps_lead - epsilon
+          )
+        
+        
+        
+        # calc outliers by z-stand ONLY using last 30 eps
+        cur_last_eps_used <- 25 # needs to be larger than N (at least N + 1)
+        z <- scale(cur_df_eps$eps_diff_next[(nrow(cur_df_eps) - cur_last_eps_used):nrow(cur_df_eps)])
+        
+        
+        n_above_1 <- sum(z > 1, na.rm = TRUE)
+        n_total   <- sum(!is.na(z))
+
+        
+        outliers_z1_part <- cur_df_eps$eps_diff_next %>% .[(nrow(cur_df_eps) - cur_last_eps_used):nrow(cur_df_eps)] %>% .[z > 1]
+        outliers_z2_part <- cur_df_eps$eps_diff_next %>% .[(nrow(cur_df_eps) - cur_last_eps_used):nrow(cur_df_eps)] %>% .[z > 2]
+        outliers_z3_part <- cur_df_eps$eps_diff_next %>% .[(nrow(cur_df_eps) - cur_last_eps_used):nrow(cur_df_eps)] %>% .[z > 3]
+        
+        if (length(na.omit(outliers_z1_part)) > 0) {
+          cur_df_eps$eps_z1_outliers_part <- cur_df_eps$eps_diff_next >= min(outliers_z1_part, na.rm = TRUE)
+        } else {
+          cur_df_eps$eps_z1_outliers_part <- FALSE
+        }
+        
+        if (length(na.omit(outliers_z2_part)) > 0) {
+          cur_df_eps$eps_z2_outliers_part <- cur_df_eps$eps_diff_next >= min(outliers_z2_part, na.rm = TRUE)
+        } else {
+          cur_df_eps$eps_z2_outliers_part <- FALSE
+        }
+        
+        if (length(na.omit(outliers_z3_part)) > 0) {
+          cur_df_eps$eps_z3_outliers_part <- cur_df_eps$eps_diff_next >= min(outliers_z3_part, na.rm = TRUE)
+        } else {
+          cur_df_eps$eps_z3_outliers_part <- FALSE
+        }
+        
+        
+        # IQR of scaled data
+        Q1 <- quantile(z, 0.25, na.rm = TRUE)
+        Q3 <- quantile(z, 0.75, na.rm = TRUE)
+        
+        IQR_val <- Q3 - Q1
+        
+        # box plot
+        n_above_1 <- sum(z > 1, na.rm = TRUE)
+        n_total   <- sum(!is.na(z))
+        
+        
+        z_plot <- na.omit(z)
+        ggplot(data.frame((z_plot)), aes(y = z_plot)) +
+          geom_boxplot() +
+          geom_hline(
+            yintercept = c(1, 2, 3),
+            colour = "red",
+            linetype = "dashed"
+          ) +
+          theme_bw() 
+        
+        ggsave(file.path(plotFolder, str_c(type_name, "_boxplot_epsilon_diff_last_eps_only", ".png")), width = 4, height = 4)
+        
+        
+        IQR_rel <- 1.5
+        # eps_lower <- Q1 - IQR_rel * IQR_val
+        eps_upper <- Q3 + IQR_rel * IQR_val
+        
+        
+        outliers_whisker_part <- cur_df_eps$eps_diff_next %>% .[(nrow(cur_df_eps) - cur_last_eps_used):nrow(cur_df_eps)] %>% .[z > eps_upper]
+        
+        Q90 <- quantile(z, 0.9, na.rm = TRUE) # 90% quantile
+        outliers_q_part <- cur_df_eps$eps_diff_next %>% .[(nrow(cur_df_eps) - cur_last_eps_used):nrow(cur_df_eps)] %>% .[z > Q90]
+        
+
+        if (length(na.omit(outliers_whisker_part)) > 0) {
+          cur_df_eps$eps_whisker_outliers_part <- cur_df_eps$eps_diff_next >= min(outliers_whisker_part, na.rm = TRUE)
+        } else {
+          cur_df_eps$eps_whisker_outliers_part <- FALSE
+        }
+        
+        if (length(na.omit(outliers_q_part)) > 0) {
+          cur_df_eps$eps_q90_outliers_part <- cur_df_eps$eps_diff_next >= min(outliers_q_part, na.rm = TRUE)
+        } else {
+          cur_df_eps$eps_q90_outliers_part <- FALSE
+        }
+        
+        
+        # minimum number of rounds in grouping process without stopping (to not end with too few groups, e.g. N = n_groups)
+        min_groups <- N*0.5
+        
+        
+        cur_df_eps <- cur_df_eps %>% 
+          select(epsilon, eps_q90_outliers_part, eps_whisker_outliers_part, eps_z1_outliers_part, eps_z2_outliers_part, eps_z1_outliers_part, everything())
+          
+        
+        list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_epsilon"]] <- cur_df_eps
+        
+        
+        # fill last row
+        cur_df_eps$eps_z1_outliers_part[nrow(cur_df_eps)] <- TRUE
+        cur_df_eps$eps_z2_outliers_part[nrow(cur_df_eps)] <- TRUE
+        cur_df_eps$eps_z3_outliers_part[nrow(cur_df_eps)] <- TRUE
+        cur_df_eps$eps_whisker_outliers_part[nrow(cur_df_eps)] <- TRUE
+        cur_df_eps$eps_q90_outliers_part[nrow(cur_df_eps)] <- TRUE
+
+
+        
+        next_larger_krit_q90 <- (1:nrow(cur_df_eps))[cur_df_eps$eps_q90_outliers_part] # eps z outlier
+        next_larger_krit_whisker <- (1:nrow(cur_df_eps))[cur_df_eps$eps_whisker_outliers_part] # eps z outlier
+        next_larger_krit_z1 <- (1:nrow(cur_df_eps))[cur_df_eps$eps_z1_outliers_part] # eps z outlier
+        next_larger_krit_z2 <- (1:nrow(cur_df_eps))[cur_df_eps$eps_z2_outliers_part] # eps z outlier
+        next_larger_krit_z3 <- (1:nrow(cur_df_eps))[cur_df_eps$eps_z3_outliers_part] # eps z outlier
+       
+        
+        best_grouping_q90 <- min(next_larger_krit_q90[next_larger_krit_q90 > min_groups], na.rm = TRUE)
+        best_grouping_whisker <- min(next_larger_krit_whisker[next_larger_krit_whisker > min_groups], na.rm = TRUE)
+        best_grouping_z1 <- min(next_larger_krit_z1[next_larger_krit_z1 > min_groups], na.rm = TRUE)
+        best_grouping_z2 <- min(next_larger_krit_z2[next_larger_krit_z2 > min_groups], na.rm = TRUE)
+        best_grouping_z3 <- min(next_larger_krit_z3[next_larger_krit_z3 > min_groups], na.rm = TRUE)
+        
+        
+        # if (best_grouping_z1 < best_grouping_whisker) {
+        #   stop("sdfkn")
+        # }
+        
+        # add to df
+        df_best$best_grouping_q90[df_best$cpt == cpt_to_compare] <- best_grouping_q90
+        df_best$best_grouping_whisker[df_best$cpt == cpt_to_compare] <- best_grouping_whisker
+        df_best$best_grouping_z1[df_best$cpt == cpt_to_compare] <- best_grouping_z1
+        df_best$best_grouping_z2[df_best$cpt == cpt_to_compare] <- best_grouping_z2
+        df_best$best_grouping_z3[df_best$cpt == cpt_to_compare] <- best_grouping_z3
+        
+        if (cpt_to_compare == "belief_t1") {
+          best_grouping_real_n <- df_best$best_grouping_real_n[df_best$cpt == cpt_to_compare] <- N - 4 # last would be N-1 to stop, so stop number of groups before
+        } else if (cpt_to_compare == "choice_t") {
+          best_grouping_real_n <- df_best$best_grouping_real_n[df_best$cpt == cpt_to_compare] <- N - 6
+        } else if (cpt_to_compare == "uncertainty_t") {
+          best_grouping_real_n <- df_best$best_grouping_real_n[df_best$cpt == cpt_to_compare] <- N - 3
+        }
+        
+        
+        
+        
+        
+        
+        # get best grouping for different cut offs (real n, whisker, z...)
+        
+        # ------------------------------------------------------------------------------------
+        
+        
+        # save data (real group)
+        list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_comparison"]]  <- list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_comparison"]] %>% 
+          left_join(
+            df_participants %>% 
+              select(ID, contains(type_name)),
+            by = join_by(ID)
+          )
+        
+        colnames(list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_comparison"]])[2] <- "real_group"
+        
+        # ------------------------------------------------------------------------------------
+        
+        # save data (eps = n real groups)
+        # real n
+        df_best_grouping <- cur_df_eps[best_grouping_real_n, ]
+        cur_bg <- df_best_grouping$num
+
+        # get groups for that chosen epsilon
+        cur_df_data_theory <- list_cpts[[cpt_to_compare]]$df_groups[cur_bg, ] %>%
+            select(contains("ID_")) %>%
+            mutate(across(everything(), ~na_if(.x, "-"))) %>%
+            pivot_longer(cols = everything(), values_to = "ID", names_to = "group") %>%
+            filter(!is.na(ID)) %>%
+            separate_rows(ID, sep = ",\\s*") %>%
+            left_join(
+              df_participants %>%
+                select(ID, contains(type_name)) %>%
+                mutate(ID = as.character(ID)),
+              by = join_by(ID)
+            ) %>%
+            rename_with(~"type", contains("type"))
+        
+
+        # change group names from IDs to just increasing numbers
+        cur_df_data_theory$group_num <- cur_df_data_theory$group %>%
+          str_remove_all("ID_") %>%
+          as.numeric() %>% # for correct order
+          as.factor() %>% # to change to factors
+          as.numeric() %>% # to change to ordered numbers (to not skip numbers but just increased by one for each group)
+          as.factor() # back to factors to not count as numeric for plotting
+
+
+        # save data (real group and perfect eps = n real groups)
+        list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_comparison"]]  <- list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_comparison"]] %>%
+          left_join(
+            cur_df_data_theory %>% select(-group) %>%
+              mutate(
+                ID = as.integer(ID)
+              ) %>%
+              rename(
+                idx_group_eps_real_n = group_num,
+                real_group = type
+              ),
+            by = c("ID", "real_group")
+          )
+
+
+        
+        # ------------------------------------------------------------------------------------
+        ## 90% quantile
+        df_best_grouping <- cur_df_eps[best_grouping_q90, ]
+        cur_bg <- df_best_grouping$num
+        
+        # get groups for that chosen epsilon
+        cur_df_data_theory <- list_cpts[[cpt_to_compare]]$df_groups[cur_bg, ] %>% 
+            select(contains("ID_")) %>% 
+            mutate(across(everything(), ~na_if(.x, "-"))) %>% 
+            pivot_longer(cols = everything(), values_to = "ID", names_to = "group") %>% 
+            filter(!is.na(ID)) %>%
+            separate_rows(ID, sep = ",\\s*") %>% 
+            left_join(
+              df_participants %>% 
+                select(ID, contains(type_name)) %>% 
+                mutate(ID = as.character(ID)),
+              by = join_by(ID)
+            ) %>% 
+            rename_with(~"type", contains("type"))
+          
+        # change group names from IDs to just increasing numbers
+        cur_df_data_theory$group_num <- cur_df_data_theory$group %>% 
+          str_remove_all("ID_") %>% 
+          as.numeric() %>% # for correct order
+          as.factor() %>% # to change to factors
+          as.numeric() %>% # to change to ordered numbers (to not skip numbers but just increased by one for each group)
+          as.factor() # back to factors to not count as numeric for plotting
+          
+        # save data (real group and perfect eps = n real groups)
+        list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_comparison"]]  <- list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_comparison"]] %>% 
+          left_join(
+            cur_df_data_theory %>% select(-group) %>% 
+              mutate(
+                ID = as.integer(ID)
+              ) %>% 
+              rename(
+                idx_group_eps_q90 = group_num,
+                real_group = type
+              ),
+            by = c("ID", "real_group")
+          )
+        
+        
+        
+        
+        # ------------------------------------------------------------------------------------
+        ## whisker
+        df_best_grouping <- cur_df_eps[best_grouping_whisker, ]
+        cur_bg <- df_best_grouping$num
+        
+        # get groups for that chosen epsilon
+        cur_df_data_theory <- list_cpts[[cpt_to_compare]]$df_groups[cur_bg, ] %>% 
+            select(contains("ID_")) %>% 
+            mutate(across(everything(), ~na_if(.x, "-"))) %>% 
+            pivot_longer(cols = everything(), values_to = "ID", names_to = "group") %>% 
+            filter(!is.na(ID)) %>%
+            separate_rows(ID, sep = ",\\s*") %>% 
+            left_join(
+              df_participants %>% 
+                select(ID, contains(type_name)) %>% 
+                mutate(ID = as.character(ID)),
+              by = join_by(ID)
+            ) %>% 
+            rename_with(~"type", contains("type"))
+          
+        # change group names from IDs to just increasing numbers
+        cur_df_data_theory$group_num <- cur_df_data_theory$group %>% 
+          str_remove_all("ID_") %>% 
+          as.numeric() %>% # for correct order
+          as.factor() %>% # to change to factors
+          as.numeric() %>% # to change to ordered numbers (to not skip numbers but just increased by one for each group)
+          as.factor() # back to factors to not count as numeric for plotting
+          
+        # save data (real group and perfect eps = n real groups)
+        list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_comparison"]]  <- list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_comparison"]] %>% 
+          left_join(
+            cur_df_data_theory %>% select(-group) %>% 
+              mutate(
+                ID = as.integer(ID)
+              ) %>% 
+              rename(
+                idx_group_eps_whisker = group_num,
+                real_group = type
+              ),
+            by = c("ID", "real_group")
+          )
+        
+        
+        # ------------------------------------------------------------------------------------
+        ## z1
+        df_best_grouping <- cur_df_eps[best_grouping_z1, ]
+        cur_bg <- df_best_grouping$num
+        
+        # get groups for that chosen epsilon
+        cur_df_data_theory <- list_cpts[[cpt_to_compare]]$df_groups[cur_bg, ] %>% 
+            select(contains("ID_")) %>% 
+            mutate(across(everything(), ~na_if(.x, "-"))) %>% 
+            pivot_longer(cols = everything(), values_to = "ID", names_to = "group") %>% 
+            filter(!is.na(ID)) %>%
+            separate_rows(ID, sep = ",\\s*") %>% 
+            left_join(
+              df_participants %>% 
+                select(ID, contains(type_name)) %>% 
+                mutate(ID = as.character(ID)),
+              by = join_by(ID)
+            ) %>% 
+            rename_with(~"type", contains("type"))
+          
+        # change group names from IDs to just increasing numbers
+        cur_df_data_theory$group_num <- cur_df_data_theory$group %>% 
+          str_remove_all("ID_") %>% 
+          as.numeric() %>% # for correct order
+          as.factor() %>% # to change to factors
+          as.numeric() %>% # to change to ordered numbers (to not skip numbers but just increased by one for each group)
+          as.factor() # back to factors to not count as numeric for plotting
+          
+        # save data (real group and perfect eps = n real groups)
+        list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_comparison"]]  <- list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_comparison"]] %>% 
+          left_join(
+            cur_df_data_theory %>% select(-group) %>% 
+              mutate(
+                ID = as.integer(ID)
+              ) %>% 
+              rename(
+                idx_group_eps_z1 = group_num,
+                real_group = type
+              ),
+            by = c("ID", "real_group")
+          )
+        
+        # ------------------------------------------------------------------------------------
+        ## z2
+        df_best_grouping <- cur_df_eps[best_grouping_z2, ]
+        cur_bg <- df_best_grouping$num
+        
+        # get groups for that chosen epsilon
+        cur_df_data_theory <- list_cpts[[cpt_to_compare]]$df_groups[cur_bg, ] %>% 
+            select(contains("ID_")) %>% 
+            mutate(across(everything(), ~na_if(.x, "-"))) %>% 
+            pivot_longer(cols = everything(), values_to = "ID", names_to = "group") %>% 
+            filter(!is.na(ID)) %>%
+            separate_rows(ID, sep = ",\\s*") %>% 
+            left_join(
+              df_participants %>% 
+                select(ID, contains(type_name)) %>% 
+                mutate(ID = as.character(ID)),
+              by = join_by(ID)
+            ) %>% 
+            rename_with(~"type", contains("type"))
+          
+        # change group names from IDs to just increasing numbers
+        cur_df_data_theory$group_num <- cur_df_data_theory$group %>% 
+          str_remove_all("ID_") %>% 
+          as.numeric() %>% # for correct order
+          as.factor() %>% # to change to factors
+          as.numeric() %>% # to change to ordered numbers (to not skip numbers but just increased by one for each group)
+          as.factor() # back to factors to not count as numeric for plotting
+          
+        # save data (real group and perfect eps = n real groups)
+        list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_comparison"]]  <- list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_comparison"]] %>% 
+          left_join(
+            cur_df_data_theory %>% select(-group) %>% 
+              mutate(
+                ID = as.integer(ID)
+              ) %>% 
+              rename(
+                idx_group_eps_z2 = group_num,
+                real_group = type
+              ),
+            by = c("ID", "real_group")
+          )
+        
+        # ------------------------------------------------------------------------------------
+        ## z3
+        df_best_grouping <- cur_df_eps[best_grouping_z3, ]
+        cur_bg <- df_best_grouping$num
+        
+        # get groups for that chosen epsilon
+        cur_df_data_theory <- list_cpts[[cpt_to_compare]]$df_groups[cur_bg, ] %>% 
+            select(contains("ID_")) %>% 
+            mutate(across(everything(), ~na_if(.x, "-"))) %>% 
+            pivot_longer(cols = everything(), values_to = "ID", names_to = "group") %>% 
+            filter(!is.na(ID)) %>%
+            separate_rows(ID, sep = ",\\s*") %>% 
+            left_join(
+              df_participants %>% 
+                select(ID, contains(type_name)) %>% 
+                mutate(ID = as.character(ID)),
+              by = join_by(ID)
+            ) %>% 
+            rename_with(~"type", contains("type"))
+          
+        # change group names from IDs to just increasing numbers
+        cur_df_data_theory$group_num <- cur_df_data_theory$group %>% 
+          str_remove_all("ID_") %>% 
+          as.numeric() %>% # for correct order
+          as.factor() %>% # to change to factors
+          as.numeric() %>% # to change to ordered numbers (to not skip numbers but just increased by one for each group)
+          as.factor() # back to factors to not count as numeric for plotting
+          
+        # save data (real group and perfect eps = n real groups)
+        list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_comparison"]]  <- list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_comparison"]] %>% 
+          left_join(
+            cur_df_data_theory %>% select(-group) %>% 
+              mutate(
+                ID = as.integer(ID)
+              ) %>% 
+              rename(
+                idx_group_eps_z3 = group_num,
+                real_group = type
+              ),
+            by = c("ID", "real_group")
+          )
+        
+      }
+      
+      
+      
+      
+        
+      # save best grouping for different cut offs
+      list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][["df_best_grouping"]] <- df_best
+      
+        
+    
+      # print(str_c("          Start calculating distances (", format(Sys.time(), "%H:%M"), ")"))
+      
+      # Calc & plot distances: optimal epsilon chosen from data
+      list_final_groups <- list()
+      
+      for (cpt_to_compare in cpts) {
+        
+        type_name <- ifelse(
+          cpt_to_compare == "belief_t1",
+          "B_t_plus_1",
+          str_remove(cpt_to_compare, "_t")
+        )
+        
+        
+        # name list if names are not included (should be IDs)
+        factor_names <- names(list_ID_fit)
+        if (is.null(factor_names)) {
+          factor_names <- as.character(seq_along(list_ID_fit))
+        }
+        
+        replace_zero_value <- 1e-6
+        Lambda <- distance_matrix(list_ID_fit, replace_zero_value, cpt_to_compare)
+        
+        m <- length(list_ID_fit)
+        if (m < 2) return(list(L = list(), epsilon = numeric(0)))
+        
+        active_Lambda <- Lambda
+        active <- rep(TRUE, m)
+        trees_at <- vector("list", m) # save list structure of grouping
+        epsilon <- numeric(m - 1)
+        
+        
+          
+        l <- 1
+          
+          
+            
+        inds <- which(upper.tri(Lambda, diag = FALSE), arr.ind = TRUE)
+        
+        df_distances <- data.frame(
+          group1_num = inds[, 1],
+          group1 = inds[, 1],
+          group1_idx = inds[, 1],
+          group2_num = inds[, 2],
+          group2 = inds[, 2],
+          group2_idx = inds[, 2],
+          distance = Lambda[inds]
+        )
+        
+        
+        df_real_groups_summarise <- df_participants %>%
+              select(ID, contains(type_name)) %>%
+              mutate(ID = as.character(ID))
+        
+        colnames(df_real_groups_summarise)[2] <- "real_groups"
+
+        cur_group_nums <- df_real_groups_summarise$ID %>% unique()
+        for (i_rename in cur_group_nums) {
+          cur_group_id <- i_rename
+          cur_group_name <- df_real_groups_summarise$real_groups[df_real_groups_summarise$ID == i_rename]
+          df_distances$group1[df_distances$group1 == cur_group_id] <- str_c(cur_group_name, collapse = ", ")
+          # df_distances$group1_num_OLD[df_distances$group1_num == cur_group_id] <- str_c(cur_group_id, " (", str_c(cur_group_name, collapse = ", "), ")")
+          df_distances$group1_num[df_distances$group1_num == cur_group_id] <- str_c(cur_group_name, " (id: ", cur_group_id, ")")
+          df_distances$group2[df_distances$group2 == cur_group_id] <- str_c(cur_group_name, collapse = ", ")
+          # df_distances$group2_num_OLD[df_distances$group2_num == cur_group_id] <- str_c(cur_group_id, " (", str_c(cur_group_name, collapse = ", "), ")")
+          df_distances$group2_num[df_distances$group2_num == cur_group_id] <- str_c(cur_group_name, " (id: ", cur_group_id, ")")
+        }
+        
+        list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_distances"]] <- df_distances
+
+            
+        # # Multidimensional Scaling (MDS)
+        group_names_sort <- sort(unique(c(df_distances$group1_num, df_distances$group2_num)))
+        dist_matrix <- matrix(0, nrow = length(group_names_sort), ncol = length(group_names_sort),
+                      dimnames = list(group_names_sort, group_names_sort))
+        dist_matrix[cbind(df_distances$group2_num, df_distances$group1_num)] <- df_distances$distance
+        dist_matrix <- dist_matrix + t(dist_matrix)
+
+            
+        mds <- cmdscale(as.dist(dist_matrix), k = 2)
+            
+        
+        
+        if (cpt_to_compare == "uncertainty_t") {
+          n_groups <- length(unique(df_participants$type_uncertainty)) # number of groups (assume k means knows best)
+        } else if (cpt_to_compare == "choice_t") {
+          n_groups <- length(unique(df_participants$type_choice)) # number of groups (assume k means knows best)
+        } else if (cpt_to_compare == "belief_t1") {
+          n_groups <- length(unique(df_participants$type_B_t_plus_1)) # number of groups (assume k means knows best)
+        } else {
+          stop("DIDN'T CHOOSE VALID CPT")
+        }
+        
+        
+        
+        
+        # to save and order data to fit to other stuff
+        df_mds <- mds %>% data.frame()
+        colnames(df_mds) <- c("distance_x", "distance_y")
+        
+        df_mds$distance_x_scaled <- df_mds$distance_x %>% scale() # scale x
+        df_mds$distance_y_scaled <- df_mds$distance_y %>% scale() # scale y
+        
+        df_mds$real_group <- sub(" .*", "", rownames(df_mds)) # get real group
+        df_mds$ID <- as.numeric(sub(".*id: ([0-9]+).*", "\\1", rownames(df_mds))) # get id
+      
+        
+        
+        # data for k-means (and dbscan)
+        data_kmeans <- mds %>% scale()
+        res_kmeans <- kmeans(data_kmeans, centers = n_groups)
+        
+        df_mds$idx_group_kmeans  <- factor(res_kmeans$cluster)
+              
+              
+        # dbscan
+        res_dbscan <- dbscan(data_kmeans, eps = 0.5, minPts = 3)
+        df_mds$idx_group_dbscan  <- factor(res_dbscan$cluster)
+        
+        
+        # order columns
+        df_mds <- df_mds %>% select(starts_with("idx_"), everything())
+        
+        
+        # add data to df
+        list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_comparison"]]  <- list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_comparison"]] %>% 
+          left_join(
+            df_mds,
+            by = c("ID", "real_group")
+          )
+
+      
+      }
+      
+      
+      i_completed_data_set <- i_completed_data_set + 1
+      
+      print(str_c(
+        "COMPLETED ", i_completed_data_set, "/", n_sampled_sets,  " (", format(Sys.time(), "%H:%M"), "):",
+        " N: ", get_idx(N, N_vec), "/", length(N_vec), 
+        ", nTrials: ", get_idx(n_trials, n_trials_vec), "/", length(n_trials_vec), 
+        ", i_rep: ", i_rep, "/", n_reps)
+      )
+      
+    } # end i_rep
+  } # end n_trials
+  
+  # save in between if server stops randomly again
+  save(list_compare_methods, file = file.path("data", str_c("nSets_", n_sampled_sets, "_list_compare_methods.RData")))
+  save(list_save_stuff, file = file.path("data", str_c("nSets_", n_sampled_sets, "_list_save_stuff.RData")))
+  print(str_c("Saved current list", " (", format(Sys.time(), "%H:%M"), "): ", i_completed_data_set, "/", n_sampled_sets))
+  
+} # end N
+
+
+# save RMSE data of comparison of data sets
+save(list_compare_methods, file = file.path("data", str_c("nSets_", n_sampled_sets, "_list_compare_methods.RData")))
+save(list_save_stuff, file = file.path("data", str_c("nSets_", n_sampled_sets, "_list_save_stuff.RData")))
+
+print("DONE!")      
+
+
+```
+
+
+
+
+
+
+
+
+# Plot Settings
+```{r}
+text_size <- 7
+text_size_rel <- 1.0
+text_size_rel2 <- 1
+
+gg_width_two <- 2.9
+gg_width_one <- 5.8
+gg_height_two <- 1.7 # 1.6
+gg_height_one <- 2.5
+
+ggsizelatex <- 0.2 # point size for comparison plots
+
+gg_height_split5 <- 7 # for split plots that are higher
+
+gg_width_mds <- gg_width_heat <- gg_width_two
+gg_height_mds <- gg_height_heat <- gg_height_two
+
+
+
+col1 = "#440154"
+col2 = "#414487"
+col3 = "#2A788E"
+col4 = "#22A884"
+col5 = "#7AD151"
+col6 = "#a6761d"
+col7 = "#e6ab02"
+```
+
+
+
+# Single data sets
+## Load file / workspace
+* If sampling is not executed but previously generated data and results are used
+```{r, eval = FALSE}
+cur_file_list <- list.files("data") %>% .[str_detect(., "list_compare_methods")] %>% sort(.) %>% .[length(.)]
+
+load(file.path("data", cur_file_list))
+
+
+N_vec <- names(list_compare_methods) %>% as.numeric()
+n_trials_vec <- names(list_compare_methods[[1]]) %>% as.numeric()
+n_reps <- length(list_compare_methods[[1]][[1]]) %>% as.numeric()
+
+cpts <- names(list_compare_methods[[1]][[1]][[1]]) %>% 
+  .[length(.):(length(.) - 2)] # %>% str_replace("uncertainty", "confidence")
+
+n_sampled_sets <-length(N_vec)*length(n_trials_vec)*n_reps
+
+
+
+# data to plot and save
+N_save <- 120 #500
+n_trials_save <- 420
+i_rep_save <- 2 #3
+cpt_save <- "belief_t1"
+
+
+# additional comparison plots - only mds & epsilon
+n_trials_save_add <- c(50, 1000)
+
+
+incl_plotting <- TRUE
+create_latex <- TRUE
+calc_only_save_plots <- TRUE
+```
+
+
+## Handle Data and Plot results
+```{r}
+df_compare_n_fit <- data.frame(
+  N = rep(N_vec, each = length(n_trials_vec)*length(cpts)*n_reps),
+  n_trials = rep(rep(n_trials_vec, each = length(cpts)*n_reps), length(N_vec)),
+  i_rep = rep(rep(1:n_reps, each = length(cpts)), length(N_vec)*length(n_trials_vec)),
+  cpt = rep(cpts, length(N_vec)*length(n_trials_vec)*n_reps),
+  real_n = NA,
+  n_groups_diff_eps_real_n = NA,
+  fit_eps_real_n = NA,
+  n_groups_diff_eps_whisker = NA,
+  fit_eps_whisker = NA,
+  n_groups_diff_eps_z1 = NA,
+  fit_eps_z1 = NA,
+  n_groups_diff_eps_z2 = NA,
+  fit_eps_z2 = NA,
+  n_groups_diff_eps_z3 = NA,
+  fit_eps_z3 = NA,
+  n_groups_diff_kmeans = NA,
+  fit_kmeans = NA,
+  n_groups_diff_dbscan = NA,
+  fit_dbscan = NA,
+  n_outliers_dbscan = NA
+)
+
+# check if all combinations are present (should be TRUE)
+nrow(unique(df_compare_n_fit[c("N","n_trials","i_rep","cpt")])) == length(N_vec)*length(n_trials_vec)*n_reps*length(cpts)
+
+
+reps <- 1:n_reps
+
+# change N_vec etc. if only one data set is used for plotting
+if (calc_only_save_plots == TRUE) {
+  N_vec <- N_save
+  n_trials_vec <- c(n_trials_save, n_trials_save_add)
+  reps <- i_rep_save
+}
+
+
+for (N in N_vec) {
+  for (n_trials in n_trials_vec) {
+    for (i_rep in reps) {
+      cur_df_best_grouping <- list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][["df_best_grouping"]]
+      cur_folder_name <- str_c("N.", N, "_nTrials.", n_trials, "_irep.", i_rep)
+      
+      for (cpt_to_compare in cpts) {
+        
+        cur_df_comparison <- list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_comparison"]]
+        cur_df_distances <- list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_distances"]]
+        
+        # real number of groups in data (groups from population)
+        df_compare_n_fit$real_n[
+          df_compare_n_fit$N == N 
+          & df_compare_n_fit$n_trials == n_trials 
+          & df_compare_n_fit$i_rep == i_rep 
+          & df_compare_n_fit$cpt == cpt_to_compare
+        ] <- cur_n_groups <- length(unique(cur_df_comparison$real_group))
+        
+        
+        K <- length(unique(cur_df_comparison$real_group)) # number of real groups for normalising data
+        
+        
+        # number of groups for eps real n
+        df_compare_n_fit$n_groups_diff_eps_real_n[
+          df_compare_n_fit$N == N 
+          & df_compare_n_fit$n_trials == n_trials 
+          & df_compare_n_fit$i_rep == i_rep 
+          & df_compare_n_fit$cpt == cpt_to_compare
+        ] <- length(unique(cur_df_comparison$idx_group_eps_real_n)) - cur_n_groups
+        
+        # fit for each grouping
+        df_compare_n_fit$fit_eps_real_n[
+          df_compare_n_fit$N == N 
+          & df_compare_n_fit$n_trials == n_trials 
+          & df_compare_n_fit$i_rep == i_rep 
+          & df_compare_n_fit$cpt == cpt_to_compare
+        ] <- cur_df_comparison %>% 
+          group_by(real_group, idx_group_eps_real_n) %>% 
+          summarise(
+            abs = n(),
+            .groups = "drop"
+          ) %>% 
+          group_by(idx_group_eps_real_n) %>% 
+          mutate(
+            rel = abs / sum(abs)
+          ) %>% 
+          group_by(idx_group_eps_real_n) %>% 
+          summarise(
+            max_rel = max(rel), .groups = "drop"
+          ) %>%
+          summarise(fit_raw = mean(max_rel)) %>%
+          summarise(
+            fit = (fit_raw - 1/K) / (1 - 1/K)
+          ) %>% 
+          pull(fit)
+        
+        # rm(K)
+        
+        
+        
+        # number of groups for q90
+        df_compare_n_fit$n_groups_diff_eps_q90[
+          df_compare_n_fit$N == N 
+          & df_compare_n_fit$n_trials == n_trials 
+          & df_compare_n_fit$i_rep == i_rep 
+          & df_compare_n_fit$cpt == cpt_to_compare
+        ] <- length(unique(cur_df_comparison$idx_group_eps_q90)) - cur_n_groups
+        
+        # fit for each grouping
+        df_compare_n_fit$fit_eps_q90[
+          df_compare_n_fit$N == N 
+          & df_compare_n_fit$n_trials == n_trials 
+          & df_compare_n_fit$i_rep == i_rep 
+          & df_compare_n_fit$cpt == cpt_to_compare
+        ] <- cur_df_comparison %>% 
+          group_by(real_group, idx_group_eps_q90) %>% 
+          summarise(
+            abs = n(),
+            .groups = "drop"
+          ) %>% 
+          group_by(idx_group_eps_q90) %>% 
+          mutate(
+            rel = abs / sum(abs)
+          ) %>% 
+          group_by(idx_group_eps_q90) %>% 
+          summarise(
+            max_rel = max(rel), .groups = "drop"
+          ) %>%
+          summarise(fit_raw = mean(max_rel)) %>%
+          summarise(
+            fit = (fit_raw - 1/K) / (1 - 1/K)
+          ) %>% 
+          pull(fit)
+        
+        # rm(K)
+        
+        
+        
+        
+        # number of groups for whisker
+        df_compare_n_fit$n_groups_diff_eps_whisker[
+          df_compare_n_fit$N == N 
+          & df_compare_n_fit$n_trials == n_trials 
+          & df_compare_n_fit$i_rep == i_rep 
+          & df_compare_n_fit$cpt == cpt_to_compare
+        ] <- length(unique(cur_df_comparison$idx_group_eps_whisker)) - cur_n_groups
+        
+        # fit for each grouping
+        df_compare_n_fit$fit_eps_whisker[
+          df_compare_n_fit$N == N 
+          & df_compare_n_fit$n_trials == n_trials 
+          & df_compare_n_fit$i_rep == i_rep 
+          & df_compare_n_fit$cpt == cpt_to_compare
+        ] <- cur_df_comparison %>% 
+          group_by(real_group, idx_group_eps_whisker) %>% 
+          summarise(
+            abs = n(),
+            .groups = "drop"
+          ) %>% 
+          group_by(idx_group_eps_whisker) %>% 
+          mutate(
+            rel = abs / sum(abs)
+          ) %>% 
+          group_by(idx_group_eps_whisker) %>% 
+          summarise(
+            max_rel = max(rel), .groups = "drop"
+          ) %>%
+          summarise(fit_raw = mean(max_rel)) %>%
+          summarise(
+            fit = (fit_raw - 1/K) / (1 - 1/K)
+          ) %>% 
+          pull(fit)
+        
+        # rm(K)
+        
+        
+        
+        # number of groups for z1
+        df_compare_n_fit$n_groups_diff_eps_z1[
+          df_compare_n_fit$N == N 
+          & df_compare_n_fit$n_trials == n_trials 
+          & df_compare_n_fit$i_rep == i_rep 
+          & df_compare_n_fit$cpt == cpt_to_compare
+        ] <- length(unique(cur_df_comparison$idx_group_eps_z1)) - cur_n_groups
+        
+        
+        # fit for each grouping
+        df_compare_n_fit$fit_eps_z1[
+          df_compare_n_fit$N == N 
+          & df_compare_n_fit$n_trials == n_trials 
+          & df_compare_n_fit$i_rep == i_rep 
+          & df_compare_n_fit$cpt == cpt_to_compare
+        ] <- cur_df_comparison %>% 
+          group_by(real_group, idx_group_eps_z1) %>% 
+          summarise(
+            abs = n(),
+            .groups = "drop"
+          ) %>% 
+          group_by(idx_group_eps_z1) %>% 
+          mutate(
+            rel = abs / sum(abs)
+          ) %>% 
+          group_by(idx_group_eps_z1) %>% 
+          summarise(
+            max_rel = max(rel), .groups = "drop"
+          ) %>%
+          summarise(fit_raw = mean(max_rel)) %>%
+          summarise(
+            fit = (fit_raw - 1/K) / (1 - 1/K)
+          ) %>% 
+          pull(fit)
+        
+        # rm(K)
+        
+        # number of groups for z2
+        df_compare_n_fit$n_groups_diff_eps_z2[
+          df_compare_n_fit$N == N 
+          & df_compare_n_fit$n_trials == n_trials 
+          & df_compare_n_fit$i_rep == i_rep 
+          & df_compare_n_fit$cpt == cpt_to_compare
+        ] <- length(unique(cur_df_comparison$idx_group_eps_z2)) - cur_n_groups
+        
+        # fit for each grouping
+        df_compare_n_fit$fit_eps_z2[
+          df_compare_n_fit$N == N 
+          & df_compare_n_fit$n_trials == n_trials 
+          & df_compare_n_fit$i_rep == i_rep 
+          & df_compare_n_fit$cpt == cpt_to_compare
+        ] <- cur_df_comparison %>% 
+          group_by(real_group, idx_group_eps_z2) %>% 
+          summarise(
+            abs = n(),
+            .groups = "drop"
+          ) %>% 
+          group_by(idx_group_eps_z2) %>% 
+          mutate(
+            rel = abs / sum(abs)
+          ) %>% 
+          group_by(idx_group_eps_z2) %>% 
+          summarise(
+            max_rel = max(rel), .groups = "drop"
+          ) %>%
+          summarise(fit_raw = mean(max_rel)) %>%
+          summarise(
+            fit = (fit_raw - 1/K) / (1 - 1/K)
+          ) %>% 
+          pull(fit)
+        
+        # rm(K)
+        
+        
+        # number of groups for z3
+        df_compare_n_fit$n_groups_diff_eps_z3[
+          df_compare_n_fit$N == N 
+          & df_compare_n_fit$n_trials == n_trials 
+          & df_compare_n_fit$i_rep == i_rep 
+          & df_compare_n_fit$cpt == cpt_to_compare
+        ] <- length(unique(cur_df_comparison$idx_group_eps_z3)) - cur_n_groups
+        
+        # fit for each grouping
+        df_compare_n_fit$fit_eps_z3[
+          df_compare_n_fit$N == N 
+          & df_compare_n_fit$n_trials == n_trials 
+          & df_compare_n_fit$i_rep == i_rep 
+          & df_compare_n_fit$cpt == cpt_to_compare
+        ] <- cur_df_comparison %>% 
+          group_by(real_group, idx_group_eps_z3) %>% 
+          summarise(
+            abs = n(),
+            .groups = "drop"
+          ) %>% 
+          group_by(idx_group_eps_z3) %>% 
+          mutate(
+            rel = abs / sum(abs)
+          ) %>% 
+          group_by(idx_group_eps_z3) %>% 
+          summarise(
+            max_rel = max(rel), .groups = "drop"
+          ) %>%
+          summarise(fit_raw = mean(max_rel)) %>%
+          summarise(
+            fit = (fit_raw - 1/K) / (1 - 1/K)
+          ) %>% 
+          pull(fit)
+        
+       
+        # number of groups for kmeans
+        df_compare_n_fit$n_groups_diff_kmeans[
+          df_compare_n_fit$N == N 
+          & df_compare_n_fit$n_trials == n_trials 
+          & df_compare_n_fit$i_rep == i_rep 
+          & df_compare_n_fit$cpt == cpt_to_compare
+        ] <- length(unique(cur_df_comparison$idx_group_kmeans)) - cur_n_groups
+        
+        # fit for each grouping
+        df_compare_n_fit$fit_kmeans[
+          df_compare_n_fit$N == N 
+          & df_compare_n_fit$n_trials == n_trials 
+          & df_compare_n_fit$i_rep == i_rep 
+          & df_compare_n_fit$cpt == cpt_to_compare
+        ] <- cur_df_comparison %>% 
+          group_by(real_group, idx_group_kmeans) %>% 
+          summarise(
+            abs = n(),
+            .groups = "drop"
+          ) %>% 
+          group_by(idx_group_kmeans) %>% 
+          mutate(
+            rel = abs / sum(abs)
+          ) %>% 
+          group_by(idx_group_kmeans) %>% 
+          summarise(
+            max_rel = max(rel), .groups = "drop"
+          ) %>%
+          summarise(fit_raw = mean(max_rel)) %>%
+          summarise(
+            fit = (fit_raw - 1/K) / (1 - 1/K)
+          ) %>% 
+          pull(fit)
+        
+        
+        # number of groups for dbscan
+        df_compare_n_fit$n_groups_diff_dbscan[
+          df_compare_n_fit$N == N 
+          & df_compare_n_fit$n_trials == n_trials 
+          & df_compare_n_fit$i_rep == i_rep 
+          & df_compare_n_fit$cpt == cpt_to_compare
+        ] <- length(unique(cur_df_comparison$idx_group_dbscan) %>% .[!unique(cur_df_comparison$idx_group_dbscan) == 0])- cur_n_groups
+        
+        # fit for each grouping
+        df_compare_n_fit$fit_dbscan[
+          df_compare_n_fit$N == N 
+          & df_compare_n_fit$n_trials == n_trials 
+          & df_compare_n_fit$i_rep == i_rep 
+          & df_compare_n_fit$cpt == cpt_to_compare
+        ] <- cur_df_comparison %>% 
+          filter(!idx_group_dbscan == 0) %>% # filter to remove outliers (not sure if should though...)
+          group_by(real_group, idx_group_dbscan) %>% 
+          summarise(
+            abs = n(),
+            .groups = "drop"
+          ) %>% 
+          group_by(idx_group_dbscan) %>% 
+          mutate(
+            rel = abs / sum(abs)
+          ) %>% 
+          group_by(idx_group_dbscan) %>% 
+          summarise(
+            max_rel = max(rel), .groups = "drop"
+          ) %>%
+          summarise(fit_raw = mean(max_rel)) %>%
+          summarise(
+            fit = (fit_raw - 1/K) / (1 - 1/K)
+          ) %>% 
+          pull(fit)
+        
+
+        
+        # check how many outliers there have been
+        df_compare_n_fit$n_outliers_dbscan[
+          df_compare_n_fit$N == N 
+          & df_compare_n_fit$n_trials == n_trials 
+          & df_compare_n_fit$i_rep == i_rep 
+          & df_compare_n_fit$cpt == cpt_to_compare
+        ] <- cur_df_comparison %>% 
+          filter(idx_group_dbscan == 0) %>% 
+          nrow()
+        
+        
+        
+        # check for plausibility
+        if (length(unique(cur_df_comparison$idx_group_eps_z2)) > length(unique(cur_df_comparison$idx_group_eps_z1))) {
+          stop("z2 cannot be higher than z1")
+        } else if (length(unique(cur_df_comparison$idx_group_eps_z3)) > length(unique(cur_df_comparison$idx_group_eps_z2))) {
+          stop("z3 cannot be higher than z2")
+        }
+        
+        
+        
+        
+        
+        ############################################################################
+        
+        if (incl_plotting || (N == N_save & n_trials %in% c(n_trials_save, n_trials_save_add) & i_rep == i_rep_save)) {
+          # Plot distance plots for all methods
+          cur_folder <- str_c("N.", N, "_nTrials.", n_trials, "_irep.", i_rep)
+          plotFolder <- file.path("plots", "loop_NnTrials", cur_folder)
+          
+            
+  
+          # Heatmap
+
+          # add distance in both directions
+          cur_df_distances_mir <- cur_df_distances %>%
+              rename(
+                group1_num = group2_num,
+                group1 = group2,
+                group2_num = group1_num,
+                group2 = group1,
+                distance = distance
+              )
+          cur_df_distances_plot <- bind_rows(
+            cur_df_distances,
+            cur_df_distances_mir
+          )
+    
+          
+          # only one label per group (not every individual)
+          
+          x_levels <- levels(factor(cur_df_distances_plot$group1_num))
+    
+          x_labels <- ifelse(
+            !duplicated(cur_df_distances_plot$group1[match(x_levels, cur_df_distances_plot$group1_num)]),
+            cur_df_distances_plot$group1[match(x_levels, cur_df_distances_plot$group1_num)],
+            ""
+          ) %>% 
+            str_replace_all("choiceBased", "choice") %>% 
+            str_replace_all("unsecure", "uns.")
+    
+          y_levels <- levels(factor(cur_df_distances_plot$group2_num))
+    
+          y_labels <- ifelse(
+            !duplicated(cur_df_distances_plot$group2[match(y_levels, cur_df_distances_plot$group2_num)]),
+            cur_df_distances_plot$group2[match(y_levels, cur_df_distances_plot$group2_num)],
+            ""
+          ) %>% 
+            substr(., 1, 1)
+          
+          
+          
+          
+          p2 <- ggplot(cur_df_distances_plot, aes(x = factor(group1_num), y = factor(group2_num), fill = distance)) +
+            geom_tile() +
+            scale_x_discrete(breaks = x_levels, labels = x_labels) +
+            scale_y_discrete(breaks = y_levels, labels = y_labels, expand = expansion(mult = c(0.02, 0.02))) +
+            scale_fill_gradientn(
+              colours = c("green", "yellow", "red"),
+              values = scales::rescale(c(0, max(cur_df_distances$distance) / 2, max(cur_df_distances$distance))),
+              limits = c(0, max(cur_df_distances$distance))
+            ) +
+            labs(
+              x = "",
+              y = "",
+              fill = "Distance"
+            ) +
+            theme_classic(base_size = text_size) +
+            theme(
+              axis.title = element_text(size = rel(text_size_rel2)),
+              axis.text = element_text(size = rel(text_size_rel2)),
+              legend.title = element_text(size = rel(text_size_rel2)),
+              axis.text.x = element_text(hjust = 0, margin = margin(t = 5)),
+              strip.text = element_text(size = rel(text_size_rel2)), # set facet label font size
+              legend.text = element_text(size = rel(text_size_rel2)),  # text distance to colour
+              legend.position = "bottom",
+              legend.box = "horizontal",
+              legend.box.margin = margin(0, 0, 0, 0),
+              legend.box.spacing = unit(0, "pt"),
+              legend.margin = margin(0, 0, 0, 0),
+              plot.margin = margin(5, 5, 5, 5),
+              legend.key.height = unit(1.0, "cm"),
+              legend.key.width  = unit(1.2, "cm"),
+              legend.spacing.y = unit(0, "cm"),
+              axis.ticks.x = element_blank(),
+              axis.ticks.y = element_blank()
+            ) +
+            guides(
+              colour = guide_legend(nrow = 1),
+              fill   = guide_colourbar(barheight = unit(0.5, "cm"))
+            )
+            
+          p2
+          # get legend and remove, then add later for equal y axis heights in different plots after export
+          legend <- get_legend(
+            p2
+          )
+
+          plot2 <- p2 + theme(legend.position = "none")
+          
+          plot2
+          ggsave(file.path(plotFolder, str_c(cpt_to_compare, "_heatmap", ".png")), width = gg_width_heat, height = gg_height_heat, dpi = 300)
+          
+          ### .tex
+          if (N == N_save & n_trials == n_trials_save & i_rep == i_rep_save & cpt_to_compare == cpt_save & create_latex == TRUE) {
+            tikz(file.path("plots", "loop_NnTrials", str_c("ds_", cpt_to_compare, "_heatmap", ".tex")), width = gg_width_heat, height = gg_height_heat, standAlone = FALSE)
+            print(dev.list())  # should not be NULL
+            
+            print(plot2)
+    
+            dev.off()
+            print(dev.list())  # should be NULL
+          }
+          
+            
+          # Distance plots and bar plots
+          
+          methods_for_comparison <- colnames(cur_df_comparison)[
+            !colnames(cur_df_comparison) %>% str_detect(., "distance") 
+            & !colnames(cur_df_comparison) == "ID"
+          ]
+          
+          for (cur_method in methods_for_comparison) {
+            
+            if (cpt_to_compare == "belief_t1") {
+              ylims <- c(-3, 3)
+              
+            } else if (cpt_to_compare == "choice_t") {
+              ylims <- c(-1.5, 4)
+              cur_df_comparison[[cur_method]] <- cur_df_comparison[[cur_method]] %>% 
+                factor(
+                  levels = c("evidence_sensitive", "semi_evidence_sensitive", "equal_prior_evidence", "semi_prior_focussed", "prior_focussed", "neg_bias"),
+                  labels = c("evid", "semiEv", "equal", "semiPr", "prior", "negB"),
+                  ordered = TRUE
+                )
+            } else if (cpt_to_compare == "uncertainty_t") {
+              ylims <- c(-1.5, 4) # c(-2, 2.5)
+              
+            }
+            
+            # set colours
+            types_sort <- sort(unique(c(cur_df_comparison[[cur_method]])))
+            n_groups <- length(types_sort)
+            
+            cols_plot <- grDevices::hcl.colors(
+              n = n_groups,
+              palette = "Dark 3"
+            )
+  
+            col_map <- setNames(cols_plot, types_sort)
+  
+            p1 <- ggplot(cur_df_comparison, aes(distance_x_scaled, distance_y_scaled, color = .data[[cur_method]])) +
+              geom_point(size = 1, alpha = 0.6) + # alpha = 0.3 (for higher N)
+              scale_y_continuous(
+                limits = ylims,
+                breaks = seq(-10, 10, 1)
+              ) +
+              scale_x_continuous(
+                limits = c(min(cur_df_comparison$distance_x_scaled)*1.2, max(cur_df_comparison$distance_x_scaled)*1.2),
+                breaks = seq(-3, 3, 0.5),
+                expand = expansion(mult = c(0.02, 0.02))
+              ) +
+              scale_color_manual(
+                values = col_map,
+                labels = function(x) sub("_.*", "", x)
+              ) +
+              theme_classic(base_size = text_size) +
+              labs(
+                x = "",
+                y = "",
+                colour = ""
+              ) +
+              theme(
+                axis.title = element_text(size = rel(text_size_rel)),
+                axis.text = element_text(size = rel(text_size_rel)),
+                legend.title = element_text(size = rel(text_size_rel)),
+                axis.text.x = element_text(margin = margin(t = 5)),
+                strip.text = element_text(size = rel(text_size_rel)), # set facet label font size
+                legend.box = "horizontal",
+                legend.box.spacing = unit(0, "pt"),
+                legend.margin = margin(0, 0, 0, 0),
+                legend.key.width = unit(0.3, "cm"), # colour field width
+                legend.key.height = unit(0.3, "cm"), # colour field width
+                legend.text = element_text(size = rel(text_size_rel), margin = margin(l = 0, r = 0, unit = "pt")),  # text distance to colour
+                plot.margin = margin(5, 5, 5, 5),
+                legend.box.margin = margin(0, 0, 0, 0),
+                legend.spacing.y = unit(0, "cm"),
+                legend.spacing.x = unit(0, "cm"),
+                legend.position = "inside",
+                legend.position.inside = c(0.5, 1.01),   # x/y in plot
+                legend.justification = c(0.5, 0.5),    # top right
+                legend.background = element_rect(
+                  fill = NA,
+                  colour = NA
+                )
+              ) +
+              guides(
+                colour = guide_legend(nrow = 1),
+                fill   = guide_colourbar(barheight = unit(0.5, "cm"))
+              )
+            
+            p1
+            
+            
+            ggsave(file.path(plotFolder, str_c(cpt_to_compare, "_mds_", cur_method, ".png")), width = 8, height = 4, dpi = 300)
+            
+            
+            if (((N == N_save & n_trials == n_trials_save & i_rep == i_rep_save & cpt_to_compare == cpt_save & cur_method %in% c("real_group", "idx_group_kmeans", "idx_group_dbscan")) || N == N_save & n_trials == n_trials_save & i_rep == i_rep_save
+                 & cur_method %in% c("real_group")) & create_latex == TRUE) {
+              tikz(file.path("plots", "loop_NnTrials", str_c("ds_", cpt_to_compare, "_mds_", cur_method, ".tex")), width = gg_width_mds, height = gg_height_mds, standAlone = FALSE)
+              print(dev.list())  # should not be NULL
+              
+              print(p1)
+    
+              dev.off()
+              print(dev.list())  # should be NULL
+            } else if (((N == N_save & n_trials %in% c(n_trials_save_add) & i_rep == i_rep_save & cpt_to_compare == cpt_save & cur_method %in% c("real_group"))) & create_latex == TRUE) {
+              tikz(file.path("plots", "loop_NnTrials", str_c("ds_", cpt_to_compare, "_mds_", cur_method, "_", n_trials, ".tex")), width = gg_width_mds, height = gg_height_mds, standAlone = FALSE)
+              print(dev.list())  # should not be NULL
+              
+              print(p1)
+    
+              dev.off()
+              print(dev.list())  # should be NULL
+            }
+              
+
+            # Bar plots
+            
+            # set colours
+            types_sort <- sort(unique(c(cur_df_comparison[["real_group"]])))
+            n_groups <- length(types_sort)
+            
+            cols_plot <- grDevices::hcl.colors(
+              n = n_groups,
+              palette = "Dark 3"
+            )
+  
+            col_map <- setNames(cols_plot, types_sort)
+            
+            g <- ggplot(cur_df_comparison, aes(x = .data[[cur_method]], fill = real_group)) +
+              geom_bar(position = "stack") + # alt: dodge
+              labs(x = "Group (data)", y = "Count", fill = "Group (Type)") +
+              scale_fill_manual(values = cols_plot) +
+              theme_bw(base_size = text_size) +
+              theme(
+                axis.title = element_text(size = rel(text_size_rel)),
+                axis.text = element_text(size = rel(text_size_rel)),
+                legend.title = element_text(size = rel(text_size_rel)),
+                axis.text.x = element_text(margin = margin(t = 5)),
+                strip.text = element_text(size = rel(text_size_rel)), # set facet label font size
+                legend.text = element_text(size = rel(text_size_rel)),  # text distance to colour
+                legend.position = "bottom"
+              ) +
+              labs(
+                fill = ""
+              )
+  
+            g
+            ggsave(file.path(plotFolder, str_c(cpt_to_compare, "_bar_", cur_method, ".png")), width = 8, height = 4, dpi = 300)
+          
+            
+            rm (g)
+              
+            
+
+                
+          }  
+          
+        
+          # plot epsilon increase (elbow plot)
+          
+          cur_df_eps <- list_compare_methods[[as.character(N)]][[as.character(n_trials)]][[i_rep]][[cpt_to_compare]][["df_epsilon"]]
+          
+          df_eps_diff_outliers_z1 <- cur_df_eps %>% filter(eps_z1_outliers_part)
+          df_eps_diff_outliers_z2 <- cur_df_eps %>% filter(eps_z2_outliers_part)
+          df_eps_diff_outliers_z3 <- cur_df_eps %>% filter(eps_z3_outliers_part)
+          
+          df_eps_diff_outliers_z <- cur_df_eps %>% 
+            filter(eps_whisker_outliers_part | eps_z1_outliers_part | eps_z2_outliers_part | eps_z3_outliers_part) %>% 
+            select(epsilon, num, eps_whisker_outliers_part, eps_z1_outliers_part, eps_z2_outliers_part, eps_z3_outliers_part) %>% 
+            pivot_longer(., cols = colnames(.)[str_detect(colnames(.), "eps_")], names_to = "z", values_to = "outlier") %>% 
+            filter(outlier) %>% 
+            mutate(
+              z = z %>% 
+                str_remove_all("eps_") %>% 
+                str_remove_all("_outliers_part") %>% 
+                str_replace_all("z", "z > ") %>% 
+                str_replace_all("whisker", "z > whisker")
+            ) %>% 
+            mutate(
+              z = z %>% factor(levels = c("z > whisker", "z > 1", "z > 2", "z > 3"), ordered = TRUE)
+            )
+          
+          g <- ggplot(cur_df_eps, aes(x = num, y = epsilon)) +
+            geom_line(linewidth = 0.5) +
+            geom_point(size = 1.5, shape = 21, colour = "black", fill = "darkgrey", alpha = 1, stroke = 0.2) +
+            geom_point(
+              data = df_eps_diff_outliers_z,
+              aes(fill = z),
+              shape = 21,
+              colour = "black",
+              stroke = 0.2,
+              size = 1.5,
+              show.legend = TRUE
+            ) +
+            scale_fill_manual(
+              values = c(
+                "z > whisker" = "gold2",
+                "z > 1" = "springgreen3",
+                "z > 2" = "deepskyblue3",
+                "z > 3" = "red2"
+              ),
+              drop = FALSE
+            ) +
+            scale_x_continuous(
+              breaks = seq(0, nrow(cur_df_eps) + 1, (nrow(cur_df_eps) + 1)/10)
+            ) +
+            scale_y_continuous(
+              breaks = seq(0, 1, 0.1)
+            ) +
+            labs(
+              y = "Epsilon\n",
+              x = "\nClustering step",
+              fill = ""
+            ) +
+            theme_classic(base_size = text_size) +
+            theme(
+              axis.title = element_text(size = rel(text_size_rel)),
+              axis.text = element_text(size = rel(text_size_rel)),
+              legend.title = element_text(size = rel(text_size_rel)),
+              axis.text.x = element_text(margin = margin(t = 5)),
+              strip.text = element_text(size = rel(text_size_rel)), # set facet label font size
+              legend.box = "horizontal",
+              legend.box.spacing = unit(0, "pt"),
+              legend.margin = margin(0, 0, 0, 0),
+              legend.key.width = unit(0.3, "cm"), # colour field width
+              legend.key.height = unit(0.3, "cm"), # colour field width
+              legend.text = element_text(size = rel(text_size_rel), margin = margin(l = 0, r = 0, unit = "pt")),  # text distance to colour
+              plot.margin = margin(5, 5, 5, 5),
+              legend.box.margin = margin(0, 0, 0, 0),
+              legend.spacing.y = unit(0, "cm"),
+              legend.spacing.x = unit(0, "cm"),
+              legend.position = "inside",
+              legend.position.inside = c(0.05, 1.00),   # x/y in plot
+              legend.justification = c(0, 1),    # top right
+              legend.background = element_rect(
+                fill = NA,
+                colour = NA
+              )
+            )
+  
+          g
+          
+          ggsave(file.path(plotFolder, str_c(cpt_to_compare, "_epsilon", ".png")), width = 8, height = 3, dpi = 300)
+  
+          
+          if (N == N_save & n_trials == n_trials_save & i_rep == i_rep_save & cpt_to_compare == cpt_save & create_latex == TRUE) {
+            tikz(file.path("plots", "loop_NnTrials", str_c("ds_", cpt_to_compare, "_epsilon", ".tex")), width = gg_width_one, height = gg_height_two, standAlone = FALSE)
+            print(dev.list())  # should not be NULL
+  
+            print(g)
+    
+            dev.off()
+            print(dev.list())  # should be NULL
+          } else if (((N == N_save & n_trials %in% c(n_trials_save_add) & i_rep == i_rep_save & cpt_to_compare == cpt_save)) & create_latex == TRUE) {
+            tikz(file.path("plots", "loop_NnTrials", str_c("ds_", cpt_to_compare, "_epsilon_", n_trials, ".tex")), width = gg_width_two, height = gg_height_two, standAlone = FALSE)
+            print(dev.list())  # should not be NULL
+            
+            g <- ggplot(cur_df_eps, aes(x = num, y = epsilon)) +
+              geom_line(linewidth = 0.5) +
+              geom_point(size = 0.5, shape = 21, colour = "black", fill = "darkgrey", alpha = 1, stroke = 0.2) +
+              geom_point(
+                data = df_eps_diff_outliers_z,
+                aes(fill = z),
+                shape = 21,
+                colour = "black",
+                stroke = 0.2,
+                size = 1.0,
+                show.legend = TRUE
+              ) +
+              scale_fill_manual(
+                values = c(
+                  "z > whisker" = "gold2",
+                  "z > 1" = "springgreen3",
+                  "z > 2" = "deepskyblue3",
+                  "z > 3" = "red2"
+                ),
+                drop = FALSE
+              ) +
+              scale_y_continuous(
+                limits = c(0, 0.5),
+                breaks = seq(0, 1, 0.1)
+              ) +
+              scale_x_continuous(
+                breaks = seq(0, nrow(cur_df_eps) + 1, (nrow(cur_df_eps) + 1)/10)
+              ) +
+              labs(
+                y = "Epsilon\n",
+                x = "",
+                fill = ""
+              ) +
+              theme_classic(base_size = text_size) +
+              theme(
+                axis.title = element_text(size = rel(text_size_rel)),
+                axis.text = element_text(size = rel(text_size_rel)),
+                legend.title = element_text(size = rel(text_size_rel)),
+                axis.text.x = element_text(margin = margin(t = 5)),
+                strip.text = element_text(size = rel(text_size_rel)), # set facet label font size
+                legend.box = "horizontal",
+                legend.box.spacing = unit(0, "pt"),
+                legend.margin = margin(0, 0, 0, 0),
+                legend.key.width = unit(0.3, "cm"), # colour field width
+                legend.key.height = unit(0.3, "cm"), # colour field width
+                legend.text = element_text(size = rel(text_size_rel), margin = margin(l = 0, r = 0, unit = "pt")),  # text distance to colour
+                plot.margin = margin(5, 5, 5, 5),
+                legend.box.margin = margin(0, 0, 0, 0),
+                legend.spacing.y = unit(0, "cm"),
+                legend.spacing.x = unit(0, "cm"),
+                legend.position = "inside",
+                legend.position.inside = c(0.05, 1.00),   # x/y in plot
+                legend.justification = c(0, 1),    # top right
+                legend.background = element_rect(
+                  fill = NA,
+                  colour = NA
+                )
+              )
+  
+            print(g)
+            
+            dev.off()
+            print(dev.list())  # should be NULL
+          }
+          
+          rm(g)
+            
+         
+        }
+        
+           
+        
+        
+        
+        
+      }
+    } # end i_rep
+    
+    print(str_c("Completed N = ", N, ", n_trials = ", n_trials, ", n_reps = ", i_rep,  " (", format(Sys.time(), "%H:%M"), ")"))
+  } # end n_trials
+  
+  # save in between if server stops randomly again
+  if (calc_only_save_plots == FALSE) {
+    save(df_compare_n_fit, file = file.path("data", str_c("nSets_", n_sampled_sets, "_df_compare_n_fit.RData")))
+  }
+  
+  print(str_c("Saved current df (", format(Sys.time(), "%H:%M"), ")"))
+  
+
+} # end N
+
+
+if (calc_only_save_plots == FALSE) {
+  save(df_compare_n_fit, file = file.path("data", str_c("nSets_", n_sampled_sets, "_df_compare_n_fit.RData")))
+}
+
+
+
+
+# check range of fit values
+df_compare_n_fit %>% select(starts_with("fit")) %>% lapply(range)
+
+
+```
+
+
+# Stop here if only created plots for specific data set
+```{r}
+if (calc_only_save_plots == TRUE) {
+  stop("Done with plots for that data set!")
+}
+```
+
+
+# Over all data sets
+
+## Load data
+```{r, eval = FALSE}
+cur_file_df <- list.files("data") %>% .[str_detect(., "df_compare_n_fit")] %>% sort(.) %>% .[length(.)]
+
+# load(file.path("data", cur_file_list))
+load(file.path("data", cur_file_df))
+
+
+N_vec <- unique(df_compare_n_fit$N) %>% sort()
+n_trials_vec <- unique(df_compare_n_fit$n_trials) %>% sort()
+n_reps <- max(df_compare_n_fit$i_rep)
+
+cpts <- unique(df_compare_n_fit$cpt)
+```
+
+
+## Plot: Points
+```{r}
+set.seed(32) # for jitter
+
+df_compare_n_fit_long <- df_compare_n_fit %>% 
+  select(-ends_with("_q90")) %>% 
+  pivot_longer(cols = contains("n_groups"), names_to = "n_method", values_to = "n_groups") %>% 
+  pivot_longer(cols = contains("fit_"), names_to = "fit_method", values_to = "fit")
+
+df_compare_n_fit_long$n_method <- df_compare_n_fit_long$n_method %>% str_remove_all("n_groups_diff_")
+df_compare_n_fit_long$fit_method <- df_compare_n_fit_long$fit_method %>% str_remove_all("fit_")
+
+
+df_compare_n_fit_long <- df_compare_n_fit_long %>% 
+  filter(n_method == fit_method) %>% 
+  rename(method = fit_method) %>% 
+  select(-n_method)
+
+
+
+df_compare_n_fit_long$method <- df_compare_n_fit_long$method %>% factor(
+  levels = c("eps_real_n", "eps_q90", "eps_whisker", "eps_z1", "eps_z2", "eps_z3", "kmeans", "dbscan"),
+  labels = c(
+    "$\\varepsilon_{\\mathrm{real n}}$",
+    "$\\varepsilon_{\\mathrm{q_90}}$",
+    "$\\varepsilon_{Q_3 + 1.5 \\cdot \\mathrm{IQR}}$",
+    "$\\varepsilon_{z > 1}$",
+    "$\\varepsilon_{z > 2}$",
+    "$\\varepsilon_{z > 3}$",
+    "kmeans",
+    "dbscan"
+  ), ordered = TRUE
+)
+
+df_compare_n_fit_long$cpt <- df_compare_n_fit_long$cpt %>% factor(
+  levels = c("uncertainty_t", "belief_t1", "choice_t"),
+  labels = c(
+    "confidence[t]",
+    "belief[t + 1]",
+    "choice[t]"
+  ), ordered = TRUE
+)
+
+df_compare_n_fit_long$n_trials <- df_compare_n_fit_long$n_trials %>% as.numeric()
+df_compare_n_fit_long$N <- df_compare_n_fit_long$N %>% factor(levels = N_vec, labels = str_c("N = ", N_vec), ordered = TRUE)
+
+
+
+ggwidth <- 8
+ggheight1 <- 8
+ggheight2 <- 5
+
+
+```
+
+
+### Plot: Mean + SD
+```{r}
+df_compare_n_fit_long_sum <- df_compare_n_fit_long %>% 
+  group_by(n_trials, method, cpt) %>% 
+  summarise(
+    mean_n_groups = mean(n_groups),
+    sd_n_groups = sd(n_groups),
+    max_n_groups = max(n_groups),
+    min_n_groups = min(n_groups),
+    mean_fit = mean(fit),
+    sd_fit = sd(fit),
+    max_fit = max(fit),
+    min_fit = min(fit)
+  )
+
+# also split by N
+df_compare_n_fit_long_sum_sN <- df_compare_n_fit_long %>% 
+  group_by(n_trials, method, cpt, N) %>% 
+  summarise(
+    mean_n_groups = mean(n_groups),
+    sd_n_groups = sd(n_groups),
+    max_n_groups = max(n_groups),
+    min_n_groups = min(n_groups),
+    mean_fit = mean(fit),
+    sd_fit = sd(fit),
+    max_fit = max(fit),
+    min_fit = min(fit)
+  )
+
+
+ggheight3 <- 10
+ggalpha <- 0.7
+gglinewidth <- 0.6
+ggpointsize <- 0
+yminfit <- floor(min(df_compare_n_fit_long_sum$mean_fit - df_compare_n_fit_long_sum$sd_fit)*10)/10
+yminfit_sN <- floor(min(df_compare_n_fit_long_sum_sN$mean_fit - df_compare_n_fit_long_sum_sN$sd_fit)*10)/10
+gglinetype <- "dashed"
+
+####################### fit
+# for all N
+
+pd <- position_dodge(width = 0.15) # minimal x offset for points
+
+
+### .tex
+if (create_latex == TRUE) {
+  tikz(file.path("plots", "loop_NnTrials", str_c("methods_msd_fit", ".tex")), width = gg_width_one, height = gg_height_one, standAlone = FALSE)
+  print(dev.list())  # should not be NULL
+}
+  
+
+ggplot(df_compare_n_fit_long_sum, aes(x = n_trials, y = mean_fit, colour = method)) +
+  geom_point(
+    position = pd,
+    size = ggpointsize,
+    alpha = ggalpha
+    ) +
+  geom_line(
+    aes(group = interaction(method, cpt)),
+    position = pd,
+    alpha = ggalpha,
+    linewidth = gglinewidth
+  ) +
+  geom_errorbar(
+    aes(
+      ymin = mean_fit - sd_fit,
+      ymax = pmin(1, mean_fit + sd_fit)
+    ),
+    width = 0.03,
+    position = pd
+  ) +
+  scale_x_continuous(
+    trans = pseudo_log_trans(base = 10),
+    breaks = c(0, n_trials_vec),
+    labels = c(0, n_trials_vec)
+  ) +
+  scale_y_continuous(
+    breaks = seq(0, 1, 0.2),
+    limits = c(yminfit, 1)
+  ) +
+  # scale_colour_discrete(
+  #   labels = function(x) parse(text = x)
+  # ) +
+  scale_colour_manual(
+    values = c(
+      "$\\varepsilon_{\\mathrm{real n}}$" = col1,
+      "$\\varepsilon_{Q_3 + 1.5 \\cdot \\mathrm{IQR}}$"       = col2,
+      "$\\varepsilon_{z > 1}$"           = col3,
+      "$\\varepsilon_{z > 2}$"           = col4,
+      "$\\varepsilon_{z > 3}$"           = col5,
+      "kmeans"                   = col6,
+      "dbscan"                   = col7
+    )
+  ) +
+  facet_wrap(~ cpt, labeller = labeller(cpt = label_parsed)) +
+  labs(
+    x = "\nNumber of trials",
+    y = str_c("Mean fit (normalised)\n"),
+    colour = ""
+  ) +
+  theme_bw(base_size = text_size) +
+  theme(
+    axis.title = element_text(size = rel(text_size_rel)),
+    axis.text = element_text(size = rel(text_size_rel)),
+    legend.title = element_text(size = rel(text_size_rel)),
+    axis.text.x = element_text(margin = margin(t = 5), angle = -90, hjust = 0, vjust = 0.5),
+    strip.text = element_text(size = rel(text_size_rel)), # set facet label font size
+    legend.text = element_text(size = rel(text_size_rel)),  # text distance to colour
+    legend.position = "bottom",
+    legend.box = "horizontal"
+  ) + 
+  guides(colour = guide_legend(nrow = 1)) # for bottom legend
+
+ggsave(file.path("plots", "loop_NnTrials", str_c("methods_msd_fit", ".png")), width = ggwidth, height = ggheight2, dpi = 300)
+
+if (create_latex == TRUE) {
+  dev.off()
+  print(dev.list())  # should be NULL
+}
+  
+
+
+
+
+
+
+
+
+### .tex
+if (create_latex == TRUE) {
+  tikz(file.path("plots", "loop_NnTrials", str_c("methods_msd_fit_split", ".tex")), width = gg_width_one, height = gg_height_split5, standAlone = FALSE)
+  print(dev.list())  # should not be NULL
+}
+  
+
+# split by N
+ggplot(df_compare_n_fit_long_sum_sN, aes(x = n_trials, y = mean_fit, colour = method)) +
+  geom_point(
+    position = pd,
+    size = ggpointsize,
+    alpha = ggalpha
+    ) +
+  geom_line(
+    aes(group = interaction(method, cpt)),
+    position = pd,
+    alpha = ggalpha,
+    linewidth = gglinewidth
+  ) +
+  geom_errorbar(
+    aes(
+      ymin = mean_fit - sd_fit,
+      ymax = pmin(1, mean_fit + sd_fit)
+    ),
+    width = 0.03,
+    position = pd
+  ) +
+  scale_x_continuous(
+    trans = pseudo_log_trans(base = 10),
+    breaks = c(0, n_trials_vec),
+    labels = c(0, n_trials_vec)
+  ) +
+  scale_y_continuous(
+    breaks = seq(0, 1, 0.2),
+    limits = c(yminfit_sN, 1)
+  ) +
+  scale_colour_manual(
+    values = c(
+      "$\\varepsilon_{\\mathrm{real n}}$" = col1,
+      "$\\varepsilon_{Q_3 + 1.5 \\cdot \\mathrm{IQR}}$"       = col2,
+      "$\\varepsilon_{z > 1}$"           = col3,
+      "$\\varepsilon_{z > 2}$"           = col4,
+      "$\\varepsilon_{z > 3}$"           = col5,
+      "kmeans"                   = col6,
+      "dbscan"                   = col7
+    )
+  ) +
+  facet_grid(N ~ cpt, labeller = labeller(cpt = label_parsed)) +
+  labs(
+    x = "\nNumber of trials",
+    y = str_c("Mean fit (normalised)\n"),
+    colour = ""
+  ) +
+  theme_bw(base_size = text_size) +
+  theme(
+    axis.title = element_text(size = rel(text_size_rel)),
+    axis.text = element_text(size = rel(text_size_rel)),
+    legend.title = element_text(size = rel(text_size_rel)),
+    axis.text.x = element_text(margin = margin(t = 5), angle = -90, hjust = 0, vjust = 0.5),
+    strip.text = element_text(size = rel(text_size_rel)), # set facet label font size
+    legend.text = element_text(size = rel(text_size_rel)),  # text distance to colour
+    legend.position = "bottom",
+    legend.box = "horizontal"
+  ) + 
+  guides(colour = guide_legend(nrow = 1))
+
+ggsave(file.path("plots", "loop_NnTrials", str_c("methods_msd_fit_split", ".png")), width = ggwidth, height = ggheight3, dpi = 300)
+
+if (create_latex == TRUE) {
+  dev.off()
+  print(dev.list())  # should be NULL
+}
+  
+
+
+
+
+####################### n groups
+
+df_compare_n_fit_long_sum_filtered <- df_compare_n_fit_long_sum %>% 
+  filter(!method == "kmeans" & ! str_detect(method, "real"))
+
+df_compare_n_fit_long_sum_sN_filtered <- df_compare_n_fit_long_sum_sN %>% 
+  filter(!method == "kmeans" & ! str_detect(method, "real"))
+
+
+
+### .tex
+if (create_latex == TRUE) {
+  tikz(file.path("plots", "loop_NnTrials", str_c("methods_msd_n_groups", ".tex")), width = gg_width_one, height = gg_height_one, standAlone = FALSE)
+  print(dev.list())  # should not be NULL
+}
+  
+
+# for all N
+ggplot(df_compare_n_fit_long_sum_filtered, aes(x = n_trials, y = mean_n_groups, colour = method)) +
+  geom_hline(yintercept = 0, linewidth = gglinewidth, linetype = gglinetype, colour = "darkgrey") +
+  geom_point(
+    position = pd,
+    size = ggpointsize,
+    alpha = ggalpha
+    ) +
+  geom_line(
+    aes(group = interaction(method, cpt)),
+    position = pd,
+    alpha = ggalpha,
+    linewidth = gglinewidth
+  ) +
+  geom_errorbar(
+    aes(
+      ymin = mean_n_groups - sd_n_groups,
+      ymax = mean_n_groups + sd_n_groups
+    ),
+    width = 0.03,
+    position = pd
+  ) +
+  scale_x_continuous(
+    trans = pseudo_log_trans(base = 10),
+    breaks = c(0, n_trials_vec),
+    labels = c(0, n_trials_vec)
+  ) +
+  scale_y_continuous(
+    breaks = -seq(-100, 100, 2)
+  ) +
+  scale_colour_manual(
+    values = c(
+      "$\\varepsilon_{\\mathrm{real n}}$" = col1,
+      "$\\varepsilon_{Q_3 + 1.5 \\cdot \\mathrm{IQR}}$"       = col2,
+      "$\\varepsilon_{z > 1}$"           = col3,
+      "$\\varepsilon_{z > 2}$"           = col4,
+      "$\\varepsilon_{z > 3}$"           = col5,
+      "kmeans"                   = col6,
+      "dbscan"                   = col7
+    )
+  ) +
+  facet_wrap(~ cpt, labeller = labeller(cpt = label_parsed)) +
+  labs(
+    x = "\nNumber of trials",
+    y = expression(n[clusters~"(data)"]~-~n[groups~"(real)"]),
+    colour = ""
+  ) +
+  theme_bw(base_size = text_size) +
+  theme(
+    axis.title = element_text(size = rel(text_size_rel)),
+    axis.text = element_text(size = rel(text_size_rel)),
+    legend.title = element_text(size = rel(text_size_rel)),
+    axis.text.x = element_text(margin = margin(t = 5), angle = -90, hjust = 0, vjust = 0.5),
+    strip.text = element_text(size = rel(text_size_rel)), # set facet label font size
+    legend.text = element_text(size = rel(text_size_rel)),  # text distance to colour
+    legend.position = "bottom",
+    legend.box = "horizontal"
+  ) + 
+  guides(colour = guide_legend(nrow = 1)) # for bottom legend
+
+ggsave(file.path("plots", "loop_NnTrials", str_c("methods_msd_n_groups", ".png")), width = ggwidth, height = ggheight2, dpi = 300)
+
+if (create_latex == TRUE) {
+  dev.off()
+  print(dev.list())  # should be NULL
+}
+  
+
+
+### .tex
+if (create_latex == TRUE) {
+  tikz(file.path("plots", "loop_NnTrials", str_c("methods_msd_n_groups_split", ".tex")), width = gg_width_one, height = gg_height_split5, standAlone = FALSE)
+  print(dev.list())  # should not be NULL
+}
+  
+
+# split by N
+ggplot(df_compare_n_fit_long_sum_sN_filtered, aes(x = n_trials, y = mean_n_groups, colour = method)) +
+  geom_hline(yintercept = 0, linewidth = gglinewidth, linetype = gglinetype, colour = "darkgrey") +
+  geom_point(
+    position = pd,
+    size = ggpointsize,
+    alpha = ggalpha
+    ) +
+  geom_line(
+    aes(group = interaction(method, cpt)),
+    position = pd,
+    alpha = ggalpha,
+    linewidth = gglinewidth
+  ) +
+  geom_errorbar(
+    aes(
+      ymin = mean_n_groups - sd_n_groups,
+      ymax = mean_n_groups + sd_n_groups
+    ),
+    width = 0.03,
+    position = pd
+  ) +
+  scale_x_continuous(
+    trans = pseudo_log_trans(base = 10),
+    # n.breaks = 4,
+    breaks = c(0, n_trials_vec),
+    labels = c(0, n_trials_vec)
+  ) +
+  scale_y_continuous(
+    breaks = -seq(-100, 100, 2)
+  ) +
+  scale_colour_manual(
+    values = c(
+      "$\\varepsilon_{\\mathrm{real n}}$" = col1,
+      "$\\varepsilon_{Q_3 + 1.5 \\cdot \\mathrm{IQR}}$"       = col2, # epsilon[1.5 * IQR]
+      "$\\varepsilon_{z > 1}$"           = col3,
+      "$\\varepsilon_{z > 2}$"           = col4,
+      "$\\varepsilon_{z > 3}$"           = col5,
+      "kmeans"                   = col6,
+      "dbscan"                   = col7
+    )
+  ) +
+  facet_grid(N ~ cpt, labeller = labeller(cpt = label_parsed)) +
+  labs(
+    x = "\nNumber of trials",
+    y = expression(n[clusters~"(data)"]~-~n[groups~"(real)"]),
+    colour = ""
+  ) +
+  theme_bw(base_size = text_size) +
+  theme(
+    axis.title = element_text(size = rel(text_size_rel)),
+    axis.text = element_text(size = rel(text_size_rel)),
+    legend.title = element_text(size = rel(text_size_rel)),
+    axis.text.x = element_text(margin = margin(t = 5), angle = -90, hjust = 0, vjust = 0.5),
+    strip.text = element_text(size = rel(text_size_rel)), # set facet label font size
+    legend.text = element_text(size = rel(text_size_rel)),  # text distance to colour
+    legend.position = "bottom",
+    legend.box = "horizontal"
+  ) + 
+  guides(colour = guide_legend(nrow = 1))
+
+ggsave(file.path("plots", "loop_NnTrials", str_c("methods_msd_n_groups_split", ".png")), width = ggwidth, height = ggheight3, dpi = 300)
+
+if (create_latex == TRUE) {
+  dev.off()
+  print(dev.list())  # should be NULL
+}
+  
+
+
+```
+
+### N ~ n_trials
+```{r}
+ggheight4 <- 4
+
+
+
+df_compare_n_fit_plot <- df_compare_n_fit %>% 
+  mutate(
+    cpt = str_replace_all(cpt, "uncertainty", "confidence")
+  )
+
+
+df_compare_n_fit_plot_sum <- df_compare_n_fit_plot %>%
+  group_by(N, cpt, n_trials) %>%
+  summarise(
+    mean_fit = mean(fit_eps_real_n, na.rm = TRUE),
+    sd_fit   = sd(fit_eps_real_n, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+
+ggplot(
+  df_compare_n_fit_plot_sum,
+  aes(x = N,
+      y = mean_fit,
+      colour = cpt,
+      group = cpt
+  )
+) +
+  geom_line(
+    linewidth = gglinewidth,
+    alpha = ggalpha
+  ) +
+  geom_point(
+    size = ggpointsize,
+    alpha = ggalpha
+  ) +
+  geom_errorbar(
+    aes(
+      ymin = mean_fit - sd_fit,
+      ymax = pmin(1, mean_fit + sd_fit)
+    ),
+    width = 0.03
+  ) +
+  scale_x_continuous(
+    trans = pseudo_log_trans(base = 10),
+    breaks = c(0, as.numeric(N_vec)),
+    labels = c(0, as.numeric(N_vec))
+  ) +
+  scale_y_continuous(
+    breaks = seq(
+      0,
+      1,
+      length.out = 6
+    ),
+    limits = c(
+      0, 
+      1
+    )
+  ) +
+  scale_colour_manual(
+    values = c(
+      "belief_t1" = col1,
+      "choice_t"  = col5,
+      "confidence_t" = col7
+    ),
+    labels = function(x) sub("_.*", "", x)
+  ) +
+  facet_wrap(~ n_trials, nrow = 1) +
+  labs(
+    x = "\nNumber of trials",
+    y = str_c("Mean fit (normalised)", "\n"),
+    colour = "CPT"
+  ) +
+  theme_bw(base_size = text_size) +
+  theme(
+    axis.title = element_text(size = rel(text_size_rel)),
+    axis.text = element_text(size = rel(text_size_rel)),
+    legend.title = element_text(size = rel(text_size_rel)),
+    axis.text.x = element_text(margin = margin(t = 5), angle = -90, hjust = 0, vjust = 0.5),
+    strip.text = element_text(size = rel(text_size_rel)),
+    legend.text = element_text(size = rel(text_size_rel)),
+    legend.position = "bottom"
+  )
+
+
+
+### .tex
+if (create_latex == TRUE) {
+  tikz(file.path("plots", "loop_NnTrials", str_c("N_nTrials_fit", ".tex")), width = gg_width_one, height = gg_height_one, standAlone = FALSE)
+  print(dev.list())  # should not be NULL
+}
+
+
+df_compare_n_fit_plot_sum$N_name <- df_compare_n_fit_plot_sum$N %>% 
+  factor(
+    levels = sort(unique(df_compare_n_fit_plot_sum$N)),
+    labels = str_c("N = ", sort(unique(df_compare_n_fit_plot_sum$N)))
+  )
+
+ggplot(
+  df_compare_n_fit_plot_sum,
+  aes(x = n_trials,
+      y = mean_fit,
+      colour = cpt,
+      group = cpt
+  )
+) +
+  geom_line(
+    linewidth = gglinewidth,
+    alpha = ggalpha
+  ) +
+  geom_point(
+    size = ggpointsize,
+    alpha = ggalpha
+  ) +
+  geom_errorbar(
+    aes(
+      ymin = mean_fit - sd_fit,
+      ymax = pmin(1, mean_fit + sd_fit)
+    ),
+    width = 0.03
+  ) +
+  scale_x_continuous(
+    trans = pseudo_log_trans(base = 10),
+    breaks = c(0, as.numeric(n_trials_vec)),
+    labels = c(0, as.numeric(n_trials_vec))
+  ) +
+  scale_y_continuous(
+    breaks = seq(
+      0,
+      1,
+      length.out = 6
+    ),
+    limits = c(
+      0, 
+      1
+    )
+  ) +
+  scale_colour_manual(
+    values = c(
+      "belief_t1" = col1,
+      "choice_t"  = col5,
+      "confidence_t" = col7
+    ),
+    labels = function(x) sub("_.*", "", x)
+  ) +
+  facet_wrap(~ N_name, nrow = 1) +
+  labs(
+    x = "\nNumber of trials",
+    y = str_c("Mean fit (normalised)", "\n"),
+    colour = "CPT"
+  ) +
+  theme_bw(base_size = text_size) +
+  theme(
+    axis.title = element_text(size = rel(text_size_rel)),
+    axis.text = element_text(size = rel(text_size_rel)),
+    legend.title = element_text(size = rel(text_size_rel)),
+    axis.text.x = element_text(margin = margin(t = 5), angle = -90, hjust = 0, vjust = 0.5),
+    strip.text = element_text(size = rel(text_size_rel)),
+    legend.text = element_text(size = rel(text_size_rel)),
+    legend.position = "bottom"
+  )
+
+
+ggsave(file.path("plots", "loop_NnTrials", str_c("N_nTrials_fit", ".png")), width = ggwidth, height = ggheight4, dpi = 300)
+
+if (create_latex == TRUE) {
+  dev.off()
+  print(dev.list())  # should be NULL
+}
+
+```
+
+
+## Number of Outliers in DBSCAN
+```{r}
+df_compare_n_fit$n_outliers_dbscan %>% mean()
+df_compare_n_fit$n_outliers_dbscan %>% sd()
+df_compare_n_fit$n_outliers_dbscan %>% max()
+df_compare_n_fit$n_outliers_dbscan %>% median()
+
+ggplot(df_compare_n_fit, aes(x = n_outliers_dbscan)) +
+  geom_histogram()
+```
+
+
+
+```{r}
+print(str_c("DONE (", format(Sys.time(), "%H:%M"), ")"))
+```
